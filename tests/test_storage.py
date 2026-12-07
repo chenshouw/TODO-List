@@ -1,0 +1,440 @@
+# -*- coding: utf-8 -*-
+"""
+TodoStorage 数据持久化单元测试。
+
+所有测试均使用临时 SQLite 数据库，不访问项目 data 目录或用户真实任务。
+"""
+
+import contextlib
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+
+from src.models import Todo
+from src.storage import DEFAULT_TRASH_RETENTION_DAYS, TodoStorage
+
+
+class TodoStorageTestCase(unittest.TestCase):
+    """为每个测试方法创建独立临时数据库，并在结束后清理。"""
+
+    def setUp(self):
+        """
+        创建临时目录和数据库实例。
+
+        Returns
+        -------
+        None
+        """
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="todo_storage_test_")
+        self.db_path = os.path.join(self.temp_dir.name, "todos.db")
+        self.storage = TodoStorage(self.db_path)
+        self.now = time.time()
+
+    def tearDown(self):
+        """
+        关闭测试遗留连接并删除临时目录。
+
+        Returns
+        -------
+        None
+        """
+        self.temp_dir.cleanup()
+
+    def _make_todo(self, text, done=False, created_at=None):
+        """
+        创建并持久化一条测试任务。
+
+        Parameters
+        ----------
+        text : str
+            任务文本。
+        done : bool, optional
+            是否已完成，默认 False。
+        created_at : float, optional
+            创建时间戳；默认使用当前测试时间。
+
+        Returns
+        -------
+        Todo
+            已写入数据库的任务对象。
+        """
+        todo = Todo(
+            text=text,
+            done=done,
+            created_at=created_at if created_at is not None else self.now,
+            updated_at=created_at if created_at is not None else self.now,
+        )
+        self.assertTrue(self.storage.add_todo(todo))
+        return todo
+
+    @contextlib.contextmanager
+    def _raw_connection(self, db_path=None):
+        """
+        提供会提交/回滚并最终关闭的测试数据库连接。
+
+        Parameters
+        ----------
+        db_path : str, optional
+            数据库路径，默认使用当前测试的主数据库。
+
+        Yields
+        ------
+        sqlite3.Connection
+            已开启事务上下文的数据库连接。测试辅助连接同样必须关闭，
+            否则 Windows 会阻止临时目录清理。
+        """
+        conn = sqlite3.connect(db_path or self.db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _execute(self, sql, params=()):
+        """
+        在测试数据库上执行写操作并提交，用于构造边界数据。
+
+        Parameters
+        ----------
+        sql : str
+            待执行的 SQL。
+        params : tuple, optional
+            SQL 参数。
+
+        Returns
+        -------
+        None
+        """
+        with self._raw_connection() as conn:
+            conn.execute(sql, params)
+
+    def _fetch_deleted_at(self, todo_id):
+        """
+        读取指定任务的删除时间。
+
+        Parameters
+        ----------
+        todo_id : str
+            任务 ID。
+
+        Returns
+        -------
+        float or None
+            数据库中的 deleted_at 值。
+        """
+        with self._raw_connection() as conn:
+            row = conn.execute(
+                "SELECT deleted_at FROM todos WHERE id = ?", (todo_id,)
+            ).fetchone()
+        return row[0] if row else None
+
+
+class DatabaseInitializationTest(TodoStorageTestCase):
+    """全新数据库和旧版本数据库升级测试。"""
+
+    def test_new_database_initializes_schema_and_index(self):
+        """全新数据库应成功建表、建索引，并能正常新增和读取任务。"""
+        todo = self._make_todo("新库任务")
+
+        with self._raw_connection() as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(todos)")]
+            indexes = {
+                row[1] for row in conn.execute("PRAGMA index_list(todos)")
+            }
+
+        self.assertIn("deleted", columns)
+        self.assertIn("deleted_at", columns)
+        self.assertIn("idx_deleted_deleted_at", indexes)
+        self.assertEqual([item.id for item in self.storage.load()], [todo.id])
+
+    def test_legacy_database_is_migrated_and_null_deleted_at_backfilled(self):
+        """缺少删除字段的旧库应自动升级，并补齐历史删除时间。"""
+        legacy_path = os.path.join(self.temp_dir.name, "legacy.db")
+        old_time = self.now - 86400 * 40
+        with self._raw_connection(legacy_path) as conn:
+            conn.execute(
+                "CREATE TABLE todos ("
+                "id TEXT PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, "
+                "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO todos (id, text, done, created_at, updated_at) "
+                "VALUES ('old-deleted', '历史删除任务', 1, ?, ?)",
+                (old_time, old_time),
+            )
+            # 旧表没有 deleted 列，先由迁移添加默认值 0，再模拟历史逻辑删除。
+        storage = TodoStorage(legacy_path)
+        with self._raw_connection(legacy_path) as conn:
+            conn.execute(
+                "UPDATE todos SET deleted = 1 WHERE id = 'old-deleted'"
+            )
+
+        # 再次初始化时补齐 deleted_at。
+        storage = TodoStorage(legacy_path)
+        deleted = storage.load_deleted()
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(deleted[0].id, "old-deleted")
+        self.assertEqual(deleted[0].deleted_at, old_time)
+        self.assertEqual(storage.load(), [])
+
+
+class TrashLifecycleTest(TodoStorageTestCase):
+    """逻辑删除、恢复和回收站查询测试。"""
+
+    def test_delete_hides_todo_and_restore_returns_it(self):
+        """逻辑删除后普通查询不可见，恢复后重新可见且删除时间清空。"""
+        todo = self._make_todo("待恢复任务")
+
+        self.assertTrue(self.storage.delete_todo(todo))
+        self.assertEqual(self.storage.load(), [])
+        self.assertEqual(self.storage.query(done=False), [])
+        self.assertEqual(self.storage.count_deleted(), 1)
+
+        trashed = self.storage.load_deleted()
+        self.assertEqual(len(trashed), 1)
+        self.assertEqual(trashed[0].id, todo.id)
+        self.assertIsNotNone(trashed[0].deleted_at)
+
+        self.assertTrue(self.storage.restore_todo(trashed[0]))
+        active = self.storage.load()
+        self.assertEqual([item.id for item in active], [todo.id])
+        self.assertFalse(active[0].deleted)
+        self.assertIsNone(active[0].deleted_at)
+        self.assertEqual(self.storage.count_deleted(), 0)
+
+    def test_restore_rejects_active_or_missing_todo(self):
+        """恢复正常或不存在的任务应返回 False，且不产生新的删除记录。"""
+        todo = self._make_todo("正常任务")
+
+        self.assertFalse(self.storage.restore_todo(todo))
+        missing = Todo(text="不存在", id="missing-id")
+        self.assertFalse(self.storage.restore_todo(missing))
+        self.assertEqual(self.storage.count_deleted(), 0)
+
+    def test_repeated_delete_does_not_extend_retention(self):
+        """重复删除同一回收站记录不应刷新原始删除时间。"""
+        todo = self._make_todo("只删除一次")
+        self.assertTrue(self.storage.delete_todo(todo))
+        first_deleted_at = self._fetch_deleted_at(todo.id)
+
+        time.sleep(0.01)
+        self.assertFalse(self.storage.delete_todo(todo))
+        self.assertEqual(self._fetch_deleted_at(todo.id), first_deleted_at)
+
+    def test_count_stats_and_export_exclude_trashed_todos(self):
+        """统计、CSV 和文本导出均不应包含回收站任务。"""
+        visible = self._make_todo("可见任务")
+        deleted = self._make_todo("删除任务")
+        self.storage.delete_todo(deleted)
+
+        stats = self.storage.count_stats()
+        self.assertEqual(stats["total"], 1)
+        self.assertEqual(stats["active"], 1)
+
+        csv_path = os.path.join(self.temp_dir.name, "tasks.csv")
+        txt_path = os.path.join(self.temp_dir.name, "tasks.txt")
+        self.assertEqual(self.storage.export_to_csv(csv_path), 1)
+        self.assertEqual(self.storage.export_to_text(txt_path), 1)
+        with open(csv_path, "r", encoding="utf-8-sig") as fp:
+            csv_content = fp.read()
+        with open(txt_path, "r", encoding="utf-8") as fp:
+            text_content = fp.read()
+        self.assertIn(visible.text, csv_content)
+        self.assertNotIn(deleted.text, csv_content)
+        self.assertIn(visible.text, text_content)
+        self.assertNotIn(deleted.text, text_content)
+
+
+class PermanentCleanupTest(TodoStorageTestCase):
+    """彻底删除、清空、过期清理和历史数据边界测试。"""
+
+    def test_hard_delete_todos_only_removes_trashed_records(self):
+        """批量删除只能移除回收站记录，传入活动任务 ID 也不能误删。"""
+        active = self._make_todo("活动任务")
+        first = self._make_todo("回收站一")
+        second = self._make_todo("回收站二")
+        self.storage.delete_todo(first)
+        self.storage.delete_todo(second)
+
+        removed = self.storage.hard_delete_todos([first.id, active.id, "missing"])
+        self.assertEqual(removed, 1)
+        self.assertEqual([item.id for item in self.storage.load()], [active.id])
+        self.assertEqual([item.id for item in self.storage.load_deleted()], [second.id])
+
+        self.assertEqual(self.storage.hard_delete_todos([]), 0)
+
+    def test_empty_trash_preserves_all_active_tasks(self):
+        """清空回收站只删除已删除记录，正常和已完成活动任务均保留。"""
+        active = self._make_todo("未完成")
+        done_active = self._make_todo("已完成", done=True)
+        trashed = self._make_todo("已删除")
+        self.storage.delete_todo(trashed)
+
+        self.assertEqual(self.storage.empty_trash(), 1)
+        remaining_ids = {item.id for item in self.storage.load()}
+        self.assertEqual(remaining_ids, {active.id, done_active.id})
+        self.assertEqual(self.storage.count_deleted(), 0)
+        self.assertEqual(self.storage.empty_trash(), 0)
+
+    def test_purge_expired_deleted_uses_deleted_at_and_protects_active(self):
+        """仅过期的回收站记录被删除，未过期记录和旧活动任务均保留。"""
+        old_active = self._make_todo(
+            "很旧的活动任务", created_at=self.now - 1000 * 86400
+        )
+        expired = self._make_todo("过期删除")
+        fresh = self._make_todo("未过期删除")
+        null_time = self._make_todo("无删除时间")
+        self.storage.delete_todo(expired)
+        self.storage.delete_todo(fresh)
+        self.storage.delete_todo(null_time)
+
+        expired_time = self.now - (DEFAULT_TRASH_RETENTION_DAYS + 1) * 86400
+        fresh_time = self.now - 86400
+        self._execute(
+            "UPDATE todos SET deleted_at = ? WHERE id = ?",
+            (expired_time, expired.id),
+        )
+        self._execute(
+            "UPDATE todos SET deleted_at = ? WHERE id = ?",
+            (fresh_time, fresh.id),
+        )
+        self._execute(
+            "UPDATE todos SET deleted_at = NULL WHERE id = ?", (null_time.id,)
+        )
+
+        removed = self.storage.purge_expired_deleted(now_ts=self.now)
+        self.assertEqual(removed, 1)
+        self.assertEqual(
+            {item.id for item in self.storage.load_deleted()},
+            {fresh.id, null_time.id},
+        )
+        self.assertEqual(
+            {item.id for item in self.storage.load()}, {old_active.id}
+        )
+
+    def test_purge_boundary_is_inclusive_and_zero_days(self):
+        """删除时间恰好等于截止时间时应清理；保留 0 天时立即清理。"""
+        boundary = self._make_todo("边界任务")
+        self.storage.delete_todo(boundary)
+        boundary_time = self.now - DEFAULT_TRASH_RETENTION_DAYS * 86400
+        self._execute(
+            "UPDATE todos SET deleted_at = ? WHERE id = ?",
+            (boundary_time, boundary.id),
+        )
+
+        self.assertEqual(
+            self.storage.purge_expired_deleted(now_ts=self.now), 1
+        )
+
+        immediate = self._make_todo("立即过期")
+        self.storage.delete_todo(immediate)
+        self.assertEqual(
+            self.storage.purge_expired_deleted(
+                retention_days=0, now_ts=time.time() + 1
+            ),
+            1,
+        )
+
+    def test_negative_retention_days_is_rejected(self):
+        """负数保留期会产生未来截止时间，应在执行 SQL 前抛出 ValueError。"""
+        with self.assertRaises(ValueError):
+            self.storage.purge_expired_deleted(retention_days=-1)
+
+    def test_compact_database_succeeds_after_empty_trash(self):
+        """清空回收站后 VACUUM 应成功，且活动任务仍可读取。"""
+        active = self._make_todo("压缩后保留")
+        trashed = self._make_todo("压缩前删除")
+        self.storage.delete_todo(trashed)
+        self.storage.empty_trash()
+
+        self.assertTrue(self.storage.compact_database())
+        self.assertEqual([item.id for item in self.storage.load()], [active.id])
+
+
+class ClearDoneScopeTest(TodoStorageTestCase):
+    """清除已完成功能与回收站之间的隔离测试。"""
+
+    def test_clear_done_does_not_touch_trashed_records(self):
+        """重复清除已完成任务不应刷新回收站记录的删除时间。"""
+        done = self._make_todo("活动已完成", done=True)
+        trashed = self._make_todo("回收站已完成", done=True)
+        self.storage.delete_todo(trashed)
+        original_deleted_at = self._fetch_deleted_at(trashed.id)
+        time.sleep(0.01)
+
+        self.assertEqual(self.storage.clear_done(), 1)
+        self.assertEqual(self._fetch_deleted_at(trashed.id), original_deleted_at)
+        self.assertEqual(self.storage.count_deleted(), 2)
+        # 活动已完成任务被本次清除操作移入回收站，因此应记录删除时间。
+        self.assertIsNotNone(self._fetch_deleted_at(done.id))
+
+        # 再次执行时，两条记录都已处于 deleted = 1，不应重复更新。
+        self.assertEqual(self.storage.clear_done(), 0)
+
+    def test_clear_done_before_only_targets_old_active_done_records(self):
+        """按日期逻辑清除只处理截止时间前的活动已完成任务。"""
+        old_done = self._make_todo(
+            "较早的已完成", done=True, created_at=self.now - 10 * 86400
+        )
+        recent_done = self._make_todo(
+            "较新的已完成", done=True, created_at=self.now
+        )
+        trashed = self._make_todo("回收站已完成", done=True)
+        self.storage.delete_todo(trashed)
+        original_deleted_at = self._fetch_deleted_at(trashed.id)
+
+        removed = self.storage.clear_done(before_ts=self.now - 5 * 86400)
+
+        self.assertEqual(removed, 1)
+        self.assertIsNotNone(self._fetch_deleted_at(old_done.id))
+        self.assertIsNone(self._fetch_deleted_at(recent_done.id))
+        self.assertEqual(self._fetch_deleted_at(trashed.id), original_deleted_at)
+
+    def test_hard_clear_done_before_only_targets_old_active_done_records(self):
+        """按日期物理清除不能删除较新的活动任务或回收站历史记录。"""
+        old_done = self._make_todo(
+            "较早的已完成", done=True, created_at=self.now - 10 * 86400
+        )
+        recent_done = self._make_todo(
+            "较新的已完成", done=True, created_at=self.now
+        )
+        trashed = self._make_todo("回收站已完成", done=True)
+        self.storage.delete_todo(trashed)
+
+        removed = self.storage.hard_clear_done(before_ts=self.now - 5 * 86400)
+
+        self.assertEqual(removed, 1)
+        # 旧任务已被物理删除，查询不到删除时间；较新的活动任务仍然存在。
+        self.assertIsNone(self._fetch_deleted_at(old_done.id))
+        self.assertIsNone(self._fetch_deleted_at(recent_done.id))
+        self.assertIn(recent_done.id, [item.id for item in self.storage.load()])
+        self.assertEqual(
+            [item.id for item in self.storage.load_deleted()], [trashed.id]
+        )
+
+    def test_hard_clear_done_only_deletes_active_done_records(self):
+        """物理清除已完成不能删除回收站中的已完成历史记录。"""
+        done = self._make_todo("活动已完成", done=True)
+        trashed = self._make_todo("回收站已完成", done=True)
+        self.storage.delete_todo(trashed)
+
+        removed = self.storage.hard_clear_done()
+        self.assertEqual(removed, 1)
+        self.assertIsNone(self._fetch_deleted_at(done.id))
+        self.assertEqual(
+            [item.id for item in self.storage.load_deleted()], [trashed.id]
+        )
+
+    def test_count_done_before_excludes_trashed_records(self):
+        """按日期统计待清除数量时应排除回收站记录。"""
+        self._make_todo("活动已完成", done=True)
+        trashed = self._make_todo("回收站已完成", done=True)
+        self.storage.delete_todo(trashed)
+
+        self.assertEqual(self.storage.count_done_before(self.now + 1), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

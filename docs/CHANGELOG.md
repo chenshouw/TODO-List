@@ -10,6 +10,41 @@
 
 ---
 
+## v1.5 — 回收站与已删除数据清理
+
+### 背景
+- 逻辑删除后的任务在普通列表中不可见，且没有恢复或彻底清理入口，长期使用会积累大量死数据。
+- 原「清除已完成」会重复更新已删除记录，可能不断刷新删除时间。
+- 原数据库初始化在全新文件上先执行 `ALTER TABLE`，导致首次创建数据库失败。
+
+### 新增
+- **回收站对话框**：展示任务内容、删除时间和剩余保留天数，支持多选恢复、彻底删除选中、清理到期和清空回收站。
+- **30 天保留期**：应用启动时自动物理删除过期记录；正常任务不会被清理。
+- **主窗口回收站入口**：实时显示回收站数量，关闭回收站后刷新主清单与统计。
+- **数据库压缩**：清空回收站后执行 `VACUUM`，回收 SQLite 文件空闲页。
+- **自动化测试**：新增 17 项存储测试和 7 项离屏 GUI 测试，全部使用临时数据库。
+
+### 修改
+- `TodoStorage` 新增 `load_deleted()`、`count_deleted()`、`restore_todo()`、`hard_delete_todos()`、`empty_trash()`、`purge_expired_deleted()`、`compact_database()`。
+- `delete_todo()` 仅更新正常任务；重复删除不会延长保留期。
+- `clear_done()` 与 `hard_clear_done()` 增加 `deleted = 0` 范围限制，不再处理回收站记录。
+- 数据库初始化改为先建表、再升级旧库字段；历史空删除时间使用 `updated_at` / `created_at` 补齐。
+- 新增 `idx_deleted_deleted_at` 索引，提升回收站查询和过期清理效率。
+- SQLite 连接上下文现在会在提交/回滚后关闭，修复 Windows 下文件被占用的问题。
+
+### 验证
+- ✅ `python -m unittest discover -s tests -v`：24 项测试全部通过。
+- ✅ `python -m compileall -q main.py src tests`：编译检查通过。
+- ✅ 旧库迁移、全新库初始化、过期边界、活动任务保护、恢复与永久删除均有自动化覆盖。
+
+### 相关文件
+- [src/storage.py](file:///d:/TODO-List/src/storage.py) — 回收站查询、恢复、清理、压缩及数据库迁移
+- [src/gui.py](file:///d:/TODO-List/src/gui.py) — `TrashDialog`、回收站入口和启动清理
+- [tests/test_storage.py](file:///d:/TODO-List/tests/test_storage.py)
+- [tests/test_gui.py](file:///d:/TODO-List/tests/test_gui.py)
+
+---
+
 ## v1.4 — 导出清单功能
 
 ### 新增

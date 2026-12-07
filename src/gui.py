@@ -4,7 +4,7 @@
 使用 PyQt5 构建 TODO-List 桌面控件，提供简洁美观的交互界面。
 """
 
-from PyQt5.QtCore import Qt, QSize, QDate
+from PyQt5.QtCore import Qt, QSize, QDate, QTimer
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QApplication,
@@ -26,14 +26,18 @@ from PyQt5.QtWidgets import (
     QDialog,
     QDateEdit,
     QFormLayout,
-    QSpinBox,
+    QAbstractItemView,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
 )
 import datetime
+import math
 import os
 import random
 
 from .models import Todo
-from .storage import TodoStorage
+from .storage import DEFAULT_TRASH_RETENTION_DAYS, TodoStorage
 
 # 过滤模式常量，用于控制任务列表展示范围
 FILTER_ALL = "all"
@@ -117,7 +121,7 @@ class TodoItemWidget(QFrame):
 
         # 删除按钮
         self.delete_btn = QPushButton("✕")
-        self.delete_btn.setToolTip("删除该任务（逻辑删除）")
+        self.delete_btn.setToolTip("删除该任务（移入回收站，可恢复）")
         self.delete_btn.setCursor(Qt.PointingHandCursor)
         self.delete_btn.setFixedSize(QSize(28, 28))
         self.delete_btn.setStyleSheet(
@@ -429,7 +433,7 @@ class DeleteTodoDialog(QDialog):
 
         # 按钮
         btn_layout = QHBoxLayout()
-        self.logical_btn = QPushButton("逻辑删除")
+        self.logical_btn = QPushButton("移入回收站")
         self.logical_btn.clicked.connect(lambda: self._on_delete_clicked(self.RESULT_LOGICAL_DELETE))
         
         self.hard_btn = QPushButton("永久删除")
@@ -465,6 +469,362 @@ class DeleteTodoDialog(QDialog):
         self.done(result_code)
 
 
+class TrashDialog(QDialog):
+    """
+    回收站对话框。
+
+    展示已逻辑删除的任务及其删除时间，支持恢复选中任务、彻底删除选中
+    任务和清空回收站。所有永久删除操作都需要用户再次确认。
+    """
+
+    def __init__(self, storage, parent=None, retention_days=DEFAULT_TRASH_RETENTION_DAYS):
+        """
+        初始化回收站对话框并加载数据。
+
+        Parameters
+        ----------
+        storage : TodoStorage
+            数据存储实例，负责回收站查询与变更。
+        parent : QWidget, optional
+            父窗口对象。
+        retention_days : int, optional
+            回收站保留天数，用于展示剩余保留时间，默认 30 天。
+        """
+        super(TrashDialog, self).__init__(parent)
+        self.storage = storage
+        self.retention_days = retention_days
+        self.todos = []
+        self.data_changed = False
+
+        self.setWindowTitle("回收站")
+        self.resize(620, 460)
+        self.setMinimumSize(QSize(480, 340))
+        self._build_ui()
+        self._apply_style()
+        self._refresh()
+
+    def _build_ui(self):
+        """构建说明文字、任务表格和操作按钮。"""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        self.info_label = QLabel()
+        self.info_label.setWordWrap(True)
+        self.info_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        layout.addWidget(self.info_label)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setObjectName("trashTable")
+        self.table.setHorizontalHeaderLabels(["任务内容", "删除时间", "保留剩余"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.horizontalHeader().setHighlightSections(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.itemSelectionChanged.connect(self._update_selection_buttons)
+        layout.addWidget(self.table, 1)
+
+        button_layout = QHBoxLayout()
+        self.restore_btn = QPushButton("恢复选中")
+        self.restore_btn.setToolTip("将选中的任务恢复到主清单")
+        self.restore_btn.clicked.connect(self._restore_selected)
+
+        self.delete_selected_btn = QPushButton("彻底删除选中")
+        self.delete_selected_btn.setObjectName("dangerButton")
+        self.delete_selected_btn.clicked.connect(self._delete_selected)
+
+        self.purge_expired_btn = QPushButton("清理到期")
+        self.purge_expired_btn.setToolTip("立即永久删除超过保留期的任务，未到期任务继续保留")
+        self.purge_expired_btn.clicked.connect(self._purge_expired)
+
+        self.empty_trash_btn = QPushButton("清空回收站")
+        self.empty_trash_btn.setObjectName("dangerButton")
+        self.empty_trash_btn.clicked.connect(self._empty_trash)
+
+        self.close_btn = QPushButton("关闭")
+        self.close_btn.clicked.connect(self.reject)
+
+        button_layout.addWidget(self.restore_btn)
+        button_layout.addWidget(self.delete_selected_btn)
+        button_layout.addWidget(self.purge_expired_btn)
+        button_layout.addWidget(self.empty_trash_btn)
+        button_layout.addStretch()
+        button_layout.addWidget(self.close_btn)
+        layout.addLayout(button_layout)
+
+    def _apply_style(self):
+        """设置回收站表格及危险操作按钮的样式。"""
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #f4f5fb;
+            }
+            QPushButton {
+                background-color: #5e60ce;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 7px 14px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: #4c4fb5;
+            }
+            QPushButton:disabled {
+                background-color: #d1d5db;
+                color: #6b7280;
+            }
+            QPushButton#dangerButton {
+                background-color: #ffffff;
+                color: #c0392b;
+                border: 1px solid #f0b4ad;
+            }
+            QPushButton#dangerButton:hover {
+                background-color: #fdecea;
+            }
+            QTableWidget#trashTable {
+                background-color: #ffffff;
+                alternate-background-color: #fafafe;
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
+                selection-background-color: #e0e7ff;
+                selection-color: #1f2937;
+                font-size: 13px;
+            }
+            QHeaderView::section {
+                background-color: #eef0fa;
+                color: #4b5563;
+                border: none;
+                padding: 8px 10px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            """
+        )
+
+    def _format_deleted_at(self, todo):
+        """
+        格式化任务删除时间。
+
+        Parameters
+        ----------
+        todo : Todo
+            回收站任务。
+
+        Returns
+        -------
+        str
+            ``YYYY-MM-DD HH:MM`` 格式的时间；缺少删除时间时返回“时间未知”。
+        """
+        timestamp = todo.deleted_at or todo.updated_at or todo.created_at
+        if not timestamp:
+            return "时间未知"
+        return datetime.datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+
+    def _format_remaining(self, todo):
+        """
+        计算并展示任务距离自动清理的剩余天数。
+
+        Parameters
+        ----------
+        todo : Todo
+            回收站任务。
+
+        Returns
+        -------
+        str
+            剩余天数文本；历史记录没有删除时间时提示手动处理，已到期时
+            提示“已到期”。按天向上取整，避免显示 0 天造成误解。
+        """
+        if todo.deleted_at is None:
+            return "可手动清理"
+        elapsed_days = (datetime.datetime.now().timestamp() - todo.deleted_at) / 86400.0
+        remaining_days = self.retention_days - elapsed_days
+        if remaining_days <= 0:
+            return "已到期"
+        return "约 {0} 天".format(max(1, int(math.ceil(remaining_days))))
+
+    def _refresh(self):
+        """重新读取回收站并刷新表格、说明和按钮可用状态。"""
+        self.todos = self.storage.load_deleted()
+        self.table.setRowCount(len(self.todos))
+
+        for row, todo in enumerate(self.todos):
+            text_item = QTableWidgetItem(todo.text)
+            text_item.setToolTip(todo.text)
+            text_item.setData(Qt.UserRole, todo.id)
+            time_item = QTableWidgetItem(self._format_deleted_at(todo))
+            remaining_item = QTableWidgetItem(self._format_remaining(todo))
+            time_item.setTextAlignment(Qt.AlignCenter)
+            remaining_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 0, text_item)
+            self.table.setItem(row, 1, time_item)
+            self.table.setItem(row, 2, remaining_item)
+
+        has_items = bool(self.todos)
+        has_selection = bool(self._selected_rows())
+        self.restore_btn.setEnabled(has_selection)
+        self.delete_selected_btn.setEnabled(has_selection)
+        self.empty_trash_btn.setEnabled(has_items)
+        self.purge_expired_btn.setEnabled(has_items)
+
+        self.info_label.setText(
+            "共 {0} 条。删除后的任务默认保留 {1} 天，到期后自动永久清除；"
+            "恢复后会回到主清单。".format(len(self.todos), self.retention_days)
+        )
+
+    def _selected_rows(self):
+        """
+        获取当前选中的表格行号。
+
+        Returns
+        -------
+        list of int
+            升序、去重后的行号列表。
+        """
+        selection_model = self.table.selectionModel()
+        if selection_model is None:
+            return []
+        return sorted({index.row() for index in selection_model.selectedRows()})
+
+    def _selected_todos(self):
+        """
+        获取选中行对应的任务对象。
+
+        Returns
+        -------
+        list of Todo
+            与当前选中行对应的任务；无效行会被跳过。
+        """
+        return [self.todos[row] for row in self._selected_rows() if row < len(self.todos)]
+
+    def _update_selection_buttons(self):
+        """根据是否存在选中行，更新恢复和彻底删除按钮的可用状态。"""
+        has_selection = bool(self._selected_rows())
+        self.restore_btn.setEnabled(has_selection)
+        self.delete_selected_btn.setEnabled(has_selection)
+
+    def _mark_changed(self):
+        """标记回收站数据已变化，供主窗口在关闭后统一刷新。"""
+        self.data_changed = True
+
+    def _restore_selected(self):
+        """恢复选中的回收站任务，并刷新列表。"""
+        selected = self._selected_todos()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先选择要恢复的任务。")
+            return
+
+        restored = 0
+        for todo in selected:
+            if self.storage.restore_todo(todo):
+                restored += 1
+        if restored:
+            self._mark_changed()
+            QMessageBox.information(self, "恢复成功", "已恢复 {0} 条任务。".format(restored))
+        else:
+            QMessageBox.warning(self, "恢复失败", "所选任务可能已被处理，请刷新后重试。")
+        self._refresh()
+
+    def _delete_selected(self):
+        """在用户确认后永久删除选中的回收站任务。"""
+        selected = self._selected_todos()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先选择要彻底删除的任务。")
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "确认彻底删除",
+            "确定永久删除选中的 {0} 条任务吗？\n此操作不可恢复。".format(len(selected)),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        removed = self.storage.hard_delete_todos([todo.id for todo in selected])
+        if removed:
+            self._mark_changed()
+            QMessageBox.information(self, "删除成功", "已永久删除 {0} 条任务。".format(removed))
+        else:
+            QMessageBox.warning(self, "删除失败", "未能删除所选任务，请检查数据库状态。")
+        self._refresh()
+
+    def _purge_expired(self):
+        """
+        立即清理超过保留期的任务。
+
+        与清空回收站不同，该操作只删除 ``deleted_at`` 已超过保留期限的
+        记录；确认后执行并刷新表格和主窗口数量。没有到期数据时仅提示，
+        不删除任何未到期任务。
+        """
+        answer = QMessageBox.question(
+            self,
+            "确认清理到期任务",
+            "将永久删除回收站中超过 {0} 天保留期的任务，此操作不可恢复。\n"
+            "未到期任务会继续保留，是否继续？".format(self.retention_days),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        removed = self.storage.purge_expired_deleted(
+            retention_days=self.retention_days
+        )
+        if removed > 0:
+            self._mark_changed()
+            QMessageBox.information(
+                self,
+                "清理完成",
+                "已永久清除 {0} 条超过 {1} 天保留期的任务。".format(
+                    removed, self.retention_days
+                ),
+            )
+        else:
+            QMessageBox.information(self, "清理完成", "当前没有已到期的回收站任务。")
+        self._refresh()
+
+    def _empty_trash(self):
+        """经二次确认后清空回收站，并压缩数据库回收空闲磁盘页。"""
+        if not self.todos:
+            QMessageBox.information(self, "提示", "回收站已经是空的。")
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "确认清空回收站",
+            "将永久删除回收站中的全部 {0} 条任务，此操作不可恢复。\n"
+            "是否继续？".format(len(self.todos)),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        removed = self.storage.empty_trash()
+        if removed <= 0:
+            QMessageBox.warning(self, "清空失败", "清空回收站失败，请检查数据库是否被占用。")
+            self._refresh()
+            return
+
+        self._mark_changed()
+        compacted = self.storage.compact_database()
+        message = "已永久删除 {0} 条任务。".format(removed)
+        if compacted:
+            message += "\n数据库空间已整理。"
+        QMessageBox.information(self, "清空成功", message)
+        self._refresh()
+
+
 class TodoMainWindow(QMainWindow):
     """
     TODO-List 主窗口。
@@ -473,7 +833,7 @@ class TodoMainWindow(QMainWindow):
     持久化任务数据。
     """
 
-    def __init__(self, storage=None):
+    def __init__(self, storage=None, trash_retention_days=DEFAULT_TRASH_RETENTION_DAYS):
         """
         初始化主窗口，包括 UI 构建、样式设置和初始数据加载。
 
@@ -481,19 +841,25 @@ class TodoMainWindow(QMainWindow):
         ----------
         storage : TodoStorage, optional
             数据存储实例，如不指定则使用默认路径创建新实例。
+        trash_retention_days : int, optional
+            回收站保留天数，默认 30 天；启动时自动清理超过期限的记录。
+            主要供测试或后续配置化使用。
         """
         super(TodoMainWindow, self).__init__()
         self.storage = storage if storage else TodoStorage()
+        self.trash_retention_days = trash_retention_days
         self.todos = []
         self.current_filter = FILTER_ALL
         self.current_group = GROUP_NONE
+        self.startup_purged_count = 0
 
         self.setWindowTitle("我的待办清单")
-        self.resize(480, 620)
-        self.setMinimumSize(QSize(380, 460))
+        self.resize(520, 640)
+        self.setMinimumSize(QSize(420, 480))
 
         self._build_ui()
         self._apply_style()
+        self._run_startup_trash_cleanup()
         self._load_todos()
         self._refresh_list()
 
@@ -611,6 +977,30 @@ class TodoMainWindow(QMainWindow):
         self.status_label = QLabel("共 0 项")
         self.status_label.setStyleSheet("color: #6b7280; font-size: 12px;")
         bottom_container.addWidget(self.status_label, 1)
+
+        # 回收站入口，按钮文字同步显示待处理数量。
+        self.trash_btn = QPushButton("回收站")
+        self.trash_btn.setObjectName("trashButton")
+        self.trash_btn.setCursor(Qt.PointingHandCursor)
+        self.trash_btn.setStyleSheet(
+            """
+            QPushButton {
+                color: #5e60ce;
+                background-color: transparent;
+                border: 1px solid #c7c9d1;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                color: #3f429c;
+                border-color: #5e60ce;
+                background-color: #eef0fa;
+            }
+            """
+        )
+        self.trash_btn.clicked.connect(self._handle_open_trash)
+        bottom_container.addWidget(self.trash_btn, 0)
 
         # 导出清单按钮
         self.export_btn = QPushButton("导出清单")
@@ -987,6 +1377,39 @@ class TodoMainWindow(QMainWindow):
         active = stats["active"]
         done = stats["done"]
         self.status_label.setText("共 {0} 项 · 未完成 {1} · 已完成 {2}".format(total, active, done))
+        self._update_trash_button()
+
+    def _update_trash_button(self):
+        """查询回收站数量并更新入口按钮文本，查询失败时仍保留默认文案。"""
+        trash_count = self.storage.count_deleted()
+        if trash_count > 0:
+            self.trash_btn.setText("回收站 ({0})".format(trash_count))
+        else:
+            self.trash_btn.setText("回收站")
+
+    def _run_startup_trash_cleanup(self):
+        """
+        启动时清理超过保留期的回收站任务。
+
+        存储层会捕获数据库异常并返回 0，因此清理失败不会阻断应用启动。
+        若确实清理了数据，则在主窗口进入事件循环后显示一次结果提示。
+        """
+        self.startup_purged_count = self.storage.purge_expired_deleted(
+            retention_days=self.trash_retention_days
+        )
+        if self.startup_purged_count > 0:
+            # QTimer 确保提示在主窗口进入事件循环后显示，不阻塞初始化。
+            QTimer.singleShot(0, self._show_startup_cleanup_message)
+
+    def _show_startup_cleanup_message(self):
+        """显示本次启动自动清理的结果提示。"""
+        QMessageBox.information(
+            self,
+            "回收站自动清理",
+            "已自动彻底清除 {0} 条超过 {1} 天保留期的任务。".format(
+                self.startup_purged_count, self.trash_retention_days
+            ),
+        )
 
     # ------------------------------------------------------------------
     # 事件处理
@@ -1039,7 +1462,7 @@ class TodoMainWindow(QMainWindow):
                 except ValueError:
                     pass
                 self._refresh_list()
-                QMessageBox.information(self, "删除成功", "任务已逻辑删除！")
+                QMessageBox.information(self, "已移入回收站", "任务已移入回收站，可在回收站中恢复。")
         elif result == DeleteTodoDialog.RESULT_HARD_DELETE:
             if self.storage.hard_delete_todo(todo):
                 try:
@@ -1048,6 +1471,18 @@ class TodoMainWindow(QMainWindow):
                     pass
                 self._refresh_list()
                 QMessageBox.information(self, "删除成功", "任务已永久删除！")
+
+    def _handle_open_trash(self):
+        """
+        打开回收站对话框，并在关闭后重新加载主清单和回收站数量。
+
+        对话框内的恢复或永久删除会直接写入数据库，因此无论以何种方式
+        关闭对话框，主窗口都重新查询，避免内存列表与数据库状态不一致。
+        """
+        dialog = TrashDialog(self.storage, self, self.trash_retention_days)
+        dialog.exec_()
+        self._load_todos()
+        self._refresh_list()
 
     def _handle_todo_updated(self, todo, new_text):
         """
@@ -1138,7 +1573,7 @@ class TodoMainWindow(QMainWindow):
 
     def _handle_clear_done(self):
         """
-        清除已完成任务的处理：显示对话框，根据用户选择执行逻辑删除。
+        清除已完成任务的处理：显示对话框，根据用户选择将任务移入回收站。
         """
         stats = self.storage.count_stats()
         done_count = stats["done"]
@@ -1166,7 +1601,11 @@ class TodoMainWindow(QMainWindow):
             self.todos = [t for t in self.todos if (not t.done) or (t.created_at > before_ts)]
 
         self._refresh_list()
-        QMessageBox.information(self, "清除成功", "已成功逻辑删除 {0} 条任务！".format(deleted))
+        QMessageBox.information(
+            self,
+            "清除成功",
+            "已将 {0} 条任务移入回收站，可在回收站中恢复或彻底删除。".format(deleted),
+        )
 
 
 def run_app():

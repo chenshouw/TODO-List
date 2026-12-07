@@ -21,13 +21,21 @@
 - ``idx_created_at``   针对 ``created_at`` 列，便于按创建时间排序 / 过滤
 - ``idx_done_created`` 针对 ``(done, created_at)`` 复合索引，便于同时按
   完成状态 + 日期进行高效查询
+- ``idx_deleted_deleted_at`` 针对 ``(deleted, deleted_at)`` 复合索引，
+  便于回收站查询和按保留期清理
 """
 
+import contextlib
 import os
 import sqlite3
 import sys
+import time
 
 from .models import Todo
+
+
+# 回收站默认保留天数；超过该期限的逻辑删除记录会在应用启动时被物理清除。
+DEFAULT_TRASH_RETENTION_DAYS = 30
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +123,8 @@ class TodoStorage(object):
         "CREATE INDEX IF NOT EXISTS idx_done         ON todos(done);",
         "CREATE INDEX IF NOT EXISTS idx_created_at   ON todos(created_at);",
         "CREATE INDEX IF NOT EXISTS idx_done_created ON todos(done, created_at);",
+        "CREATE INDEX IF NOT EXISTS idx_deleted_deleted_at "
+        "ON todos(deleted, deleted_at);",
     ]
 
     def __init__(self, db_path=None):
@@ -137,42 +147,69 @@ class TodoStorage(object):
 
     def _ensure_database(self):
         """
-        创建数据库文件所在目录，初始化表结构与索引。
+        创建数据库文件所在目录，初始化表结构、旧库字段与索引。
+
+        执行顺序必须是“先建表，再检查字段”：全新数据库在首次连接时还没有
+        ``todos`` 表，若先执行 ``PRAGMA table_info`` 后的升级判断，虽然
+        PRAGMA 本身不会报错，但随后的 ``ALTER TABLE`` 会因表不存在而失败。
         """
         dir_name = os.path.dirname(self.db_path)
         if dir_name and not os.path.isdir(dir_name):
             os.makedirs(dir_name, exist_ok=True)
         with self._connect() as conn:
-            # 检查并添加 deleted 和 deleted_at 列（用于升级现有数据库）
+            # 新库直接创建完整表；已有数据库执行该语句不会改变原表。
+            conn.execute(self._CREATE_TABLE_SQL)
+
+            # 检查并添加 deleted 和 deleted_at 列（用于升级现有数据库）。
             cursor = conn.cursor()
             cursor.execute("PRAGMA table_info(todos)")
             columns = [row[1] for row in cursor.fetchall()]
-            
-            if 'deleted' not in columns:
-                conn.execute("ALTER TABLE todos ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
-            if 'deleted_at' not in columns:
+
+            if "deleted" not in columns:
+                conn.execute(
+                    "ALTER TABLE todos ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0"
+                )
+            if "deleted_at" not in columns:
                 conn.execute("ALTER TABLE todos ADD COLUMN deleted_at REAL")
-            
-            # 建表和索引
-            conn.execute(self._CREATE_TABLE_SQL)
+
+            # 早期版本的逻辑删除可能没有记录删除时间。用最后更新时间补齐，
+            # 使这些历史数据也能按照统一保留期被清理；再退化为创建时间。
+            conn.execute(
+                "UPDATE todos SET deleted_at = COALESCE(updated_at, created_at) "
+                "WHERE deleted = 1 AND deleted_at IS NULL"
+            )
+
+            # 建索引必须放在新增字段之后，保证旧库也能创建 deleted_at 索引。
             for sql in self._CREATE_INDEX_SQLS:
                 conn.execute(sql)
 
+    @contextlib.contextmanager
     def _connect(self):
         """
-        创建并返回一个新的 SQLite 连接。
+        创建并管理一个 SQLite 连接及其事务生命周期。
 
-        返回的连接会将 ``row_factory`` 设置为 ``sqlite3.Row``，
-        便于通过字段名读取记录。
+        正常退出上下文时提交事务，发生异常时回滚，最后始终关闭连接。
+        不能只依赖 ``with sqlite3.connect(...)``：该上下文管理器只负责
+        提交或回滚，不会关闭连接；在 Windows 上会导致临时数据库文件被
+        占用而无法删除。
 
-        Returns
-        -------
+        Yields
+        ------
         sqlite3.Connection
-            配置好的数据库连接对象。
+            已将 ``row_factory`` 设置为 ``sqlite3.Row`` 的连接对象。
+
+        Raises
+        ------
+        sqlite3.Error
+            数据库连接、提交或回滚失败时向上抛出，由各业务方法捕获处理。
         """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # 增删改查
@@ -197,6 +234,46 @@ class TodoStorage(object):
         except sqlite3.Error as exc:
             print("读取任务数据库失败：{0}".format(exc))
             return []
+
+    def load_deleted(self):
+        """
+        加载回收站中的任务，按删除时间倒序排列。
+
+        Returns
+        -------
+        list of Todo
+            已逻辑删除的任务列表；查询失败时返回空列表。
+        """
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, done, deleted, created_at, updated_at, deleted_at "
+                    "FROM todos WHERE deleted = 1 "
+                    "ORDER BY COALESCE(deleted_at, updated_at, created_at) DESC"
+                ).fetchall()
+            return [_row_to_todo(row) for row in rows]
+        except sqlite3.Error as exc:
+            print("读取回收站失败：{0}".format(exc))
+            return []
+
+    def count_deleted(self):
+        """
+        统计回收站中的任务数量。
+
+        Returns
+        -------
+        int
+            已逻辑删除的任务条数；查询失败时返回 0。
+        """
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM todos WHERE deleted = 1"
+                ).fetchone()
+            return row["cnt"] if row and row["cnt"] is not None else 0
+        except sqlite3.Error as exc:
+            print("统计回收站失败：{0}".format(exc))
+            return 0
 
     def query(self, done=None, start_ts=None, end_ts=None):
         """
@@ -339,18 +416,52 @@ class TodoStorage(object):
         Returns
         -------
         bool
-            成功返回 True，失败返回 False。
+            实际将正常任务标记为已删除时返回 True；任务已在回收站、不存在
+            或数据库操作失败时返回 False。重复删除不会刷新删除时间，避免
+            意外延长回收站保留期限。
         """
         try:
-            now = __import__('time').time()
+            now = time.time()
             with self._connect() as conn:
-                conn.execute(
-                    "UPDATE todos SET deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?",
+                cur = conn.execute(
+                    "UPDATE todos SET deleted = 1, deleted_at = ?, updated_at = ? "
+                    "WHERE id = ? AND deleted = 0",
                     (now, now, todo.id),
                 )
-            return True
+            return cur.rowcount > 0
         except sqlite3.Error as exc:
             print("逻辑删除任务失败：{0}".format(exc))
+            return False
+
+    def restore_todo(self, todo):
+        """
+        将回收站中的一条任务恢复为正常状态。
+
+        仅当记录当前满足 ``deleted = 1`` 时才执行更新，避免把不存在或已恢复
+        的任务误报为恢复成功。
+
+        Parameters
+        ----------
+        todo : Todo
+            要恢复的任务对象，以其 ``id`` 作为恢复依据。
+
+        Returns
+        -------
+        bool
+            实际恢复至少一条记录返回 True；记录不存在、未被删除或数据库
+            操作失败时返回 False。
+        """
+        try:
+            now = time.time()
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE todos SET deleted = 0, deleted_at = NULL, updated_at = ? "
+                    "WHERE id = ? AND deleted = 1",
+                    (now, todo.id),
+                )
+            return cur.rowcount > 0
+        except sqlite3.Error as exc:
+            print("恢复任务失败：{0}".format(exc))
             return False
 
     def hard_delete_todo(self, todo):
@@ -375,15 +486,158 @@ class TodoStorage(object):
             print("物理删除任务失败：{0}".format(exc))
             return False
 
+    def hard_delete_todos(self, todo_ids):
+        """
+        按任务 ID 批量物理删除回收站记录。
+
+        SQL 始终附带 ``deleted = 1``，因此即使调用方传入正常任务的 ID，
+        也不会通过该接口删除活动任务。ID 数量较多时按每批 500 个拆分，
+        避免超出旧版 SQLite 的参数数量上限；所有批次处于同一事务中。
+
+        Parameters
+        ----------
+        todo_ids : iterable of str
+            待彻底删除的任务 ID 集合。
+
+        Returns
+        -------
+        int
+            实际删除的记录条数；空输入或数据库失败时返回 0。
+
+        Raises
+        ------
+        TypeError
+            当 ``todo_ids`` 为 None 或其他不可迭代对象时，由 ``list()``
+            转换抛出；数据库异常则会在方法内部捕获并返回 0。
+        """
+        ids = list(todo_ids)
+        if not ids:
+            return 0
+
+        deleted_count = 0
+        try:
+            with self._connect() as conn:
+                # sqlite3 的上下文管理器在正常退出时提交，异常时回滚。
+                for start in range(0, len(ids), 500):
+                    batch = ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur = conn.execute(
+                        "DELETE FROM todos WHERE deleted = 1 AND id IN ({0})".format(
+                            placeholders
+                        ),
+                        batch,
+                    )
+                    deleted_count += cur.rowcount if cur.rowcount > 0 else 0
+            return deleted_count
+        except sqlite3.Error as exc:
+            print("批量彻底删除任务失败：{0}".format(exc))
+            return 0
+
+    def empty_trash(self):
+        """
+        清空回收站，永久删除全部已逻辑删除的任务。
+
+        Returns
+        -------
+        int
+            实际删除的记录条数；回收站为空或数据库失败时返回 0。
+
+        Notes
+        -----
+        删除条件固定为 ``deleted = 1``，不会触碰正常任务。SQLite 执行
+        DELETE 后通常不会立即缩小文件，如需回收磁盘文件空间应再调用
+        :meth:`compact_database`。数据库异常会在内部处理并打印。
+        """
+        try:
+            with self._connect() as conn:
+                cur = conn.execute("DELETE FROM todos WHERE deleted = 1")
+            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        except sqlite3.Error as exc:
+            print("清空回收站失败：{0}".format(exc))
+            return 0
+
+    def purge_expired_deleted(self, retention_days=DEFAULT_TRASH_RETENTION_DAYS, now_ts=None):
+        """
+        物理删除超过保留期限的回收站任务。
+
+        保留期以 ``deleted_at`` 为准；删除时间为 NULL 的历史记录不会在
+        这里被猜测性删除，仍可由用户在回收站中手动清理。正常任务不受影响。
+
+        Parameters
+        ----------
+        retention_days : int or float, optional
+            回收站保留天数，必须大于等于 0，默认 30 天。设置为 0 时，
+            只要删除时间不晚于当前时刻就会被清理。
+        now_ts : float, optional
+            用于计算截止时间的当前 Unix 时间戳，主要供单元测试注入；
+            默认使用 :func:`time.time`。
+
+        Returns
+        -------
+        int
+            实际物理删除的记录条数；没有过期数据或数据库失败时返回 0。
+
+        Raises
+        ------
+        ValueError
+            当 ``retention_days`` 为负数时抛出，防止计算出未来截止时间
+            而误删尚未到期的数据。
+        """
+        if retention_days < 0:
+            raise ValueError("回收站保留天数不能为负数")
+
+        current_ts = time.time() if now_ts is None else float(now_ts)
+        cutoff_ts = current_ts - float(retention_days) * 86400.0
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM todos "
+                    "WHERE deleted = 1 AND deleted_at IS NOT NULL AND deleted_at <= ?",
+                    (cutoff_ts,),
+                )
+            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        except sqlite3.Error as exc:
+            print("清理过期回收站任务失败：{0}".format(exc))
+            return 0
+
+    def compact_database(self):
+        """
+        执行 SQLite ``VACUUM``，回收删除数据后未使用的文件页。
+
+        Returns
+        -------
+        bool
+            压缩成功返回 True；数据库繁忙、存在活动事务或其他 SQLite
+            错误时打印原因并返回 False。
+
+        Notes
+        -----
+        ``VACUUM`` 会重写整个数据库，数据量大时可能耗时并需要额外磁盘
+        空间，因此只在用户手动清空回收站后调用，不在每次启动时执行。
+        """
+        try:
+            # 使用独立连接，避免调用方事务尚未提交时执行 VACUUM。
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+            return True
+        except sqlite3.Error as exc:
+            print("压缩数据库失败：{0}".format(exc))
+            return False
+
     def clear_done(self, before_ts=None):
         """
-        对已完成的任务进行逻辑删除，可选指定日期时间。
+        对当前可见的已完成任务进行逻辑删除，可选指定日期时间。
+
+        已在回收站中的记录不会被重复更新，也不会因此刷新删除时间。
 
         Parameters
         ----------
         before_ts : float, optional
             若指定，则只清除该时间戳之前创建的已完成任务。
-            若不指定，则清除所有已完成任务。
+            若不指定，则清除所有当前可见的已完成任务。
 
         Returns
         -------
@@ -391,18 +645,18 @@ class TodoStorage(object):
             实际逻辑删除的任务条数；若出错则返回 0。
         """
         try:
-            now = __import__('time').time()
+            now = time.time()
             with self._connect() as conn:
                 if before_ts is not None:
                     cur = conn.execute(
                         "UPDATE todos SET deleted = 1, deleted_at = ?, updated_at = ? "
-                        "WHERE done = 1 AND created_at <= ?",
+                        "WHERE done = 1 AND deleted = 0 AND created_at <= ?",
                         (now, now, before_ts),
                     )
                 else:
                     cur = conn.execute(
                         "UPDATE todos SET deleted = 1, deleted_at = ?, updated_at = ? "
-                        "WHERE done = 1",
+                        "WHERE done = 1 AND deleted = 0",
                         (now, now),
                     )
                 return cur.rowcount if cur.rowcount else 0
@@ -412,13 +666,15 @@ class TodoStorage(object):
 
     def hard_clear_done(self, before_ts=None):
         """
-        对已完成的任务进行物理删除（永久移除），可选指定日期时间。
+        对当前可见的已完成任务进行物理删除，可选指定日期时间。
+
+        回收站中的记录由回收站专用接口管理，此方法不会删除它们。
 
         Parameters
         ----------
         before_ts : float, optional
-            若指定，则只物理删除该时间戳之前创建的已完成任务。
-            若不指定，则物理删除所有已完成任务。
+            若指定，则只物理删除该时间戳之前创建的活动已完成任务。
+            若不指定，则物理删除所有当前可见的已完成任务。
 
         Returns
         -------
@@ -429,12 +685,13 @@ class TodoStorage(object):
             with self._connect() as conn:
                 if before_ts is not None:
                     cur = conn.execute(
-                        "DELETE FROM todos WHERE done = 1 AND created_at <= ?",
+                        "DELETE FROM todos WHERE done = 1 AND deleted = 0 "
+                        "AND created_at <= ?",
                         (before_ts,),
                     )
                 else:
                     cur = conn.execute(
-                        "DELETE FROM todos WHERE done = 1"
+                        "DELETE FROM todos WHERE done = 1 AND deleted = 0"
                     )
                 return cur.rowcount if cur.rowcount else 0
         except sqlite3.Error as exc:
