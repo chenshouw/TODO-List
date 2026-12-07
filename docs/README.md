@@ -54,9 +54,11 @@ TODO-List/
 |   |-- CHANGELOG.md           # 变更记录
 |-- build/                     # PyInstaller 构建临时目录（可忽略）
 |-- dist/                      # 打包产物目录
+    |-- TodoList-onefile/
+    |   |-- TodoList-onefile.exe  # 单文件主程序（可单独复制）
     |-- TodoList-onedir/
         |-- TodoList/
-            |-- TodoList.exe   # 主程序
+            |-- TodoList.exe   # 目录版主程序
             |-- _internal/     # Python 运行时与 PyQt5 依赖
             |-- data/          # 任务数据库目录
 ```
@@ -75,14 +77,24 @@ pip install PyQt5
 python main.py
 ```
 
-### 方式二：使用打包好的 exe（Windows）
+### 方式二：使用单文件 exe（Windows，便于复制）
+
+```
+文件位置：dist\TodoList-onefile\TodoList-onefile.exe
+```
+
+只需复制这一个 exe 即可在未安装 Python 的 Windows 电脑上运行。首次启动会解压运行环境，可能比目录版稍慢；任务数据仍保存在 **exe 所在目录** 的 `data\todos.db`，不会打包进 exe。
+
+> ⚠️ 请将 exe 放在有写入权限的普通目录（如桌面、文档或自建文件夹），不要直接放在 `C:\Program Files` 等受保护目录，否则可能无法创建或更新数据库。需要迁移现有任务时，先关闭程序，再把旧的 `data\todos.db` 复制到新 exe 所在目录的 `data\` 下。
+
+### 方式三：使用目录版 exe（Windows，启动较快）
 
 ```
 进入目录：dist\TodoList-onedir\TodoList\
 双击运行：TodoList.exe
 ```
 
-> ⚠️ 注意：onedir 模式下需保留 `_internal` 目录与 `TodoList.exe` 在同一目录，勿移动或删除其中的 DLL。
+> ⚠️ 注意：onedir 模式下需保留 `_internal` 目录与 `TodoList.exe` 在同一目录，勿单独移动 exe 或删除其中的 DLL。
 
 ---
 
@@ -249,16 +261,45 @@ python main.py
 pip install pyinstaller
 ```
 
-### 打包命令（onedir 模式，推荐）
+### 打包命令（onefile 单文件模式）
 
-```bash
-pyinstaller --noconfirm --clean --windowed ^
-    --name TodoList ^
-    --distpath dist\TodoList-onedir ^
-    --workpath build ^
-    --specpath build ^
+在项目根目录的 PowerShell 中执行：
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --windowed `
+    --name TodoList-onefile `
+    --distpath dist\TodoList-onefile `
+    --workpath build\onefile `
+    --specpath build\onefile `
     main.py
 ```
+
+产物位置：
+
+```
+dist\TodoList-onefile\TodoList-onefile.exe
+```
+
+该 exe 已包含 Python 运行时、PyQt5 和 SQLite，可单独复制分发，无需安装 Python。启动时会将运行环境解压到系统临时目录，因此首次启动通常比目录版慢；任务数据不写入临时目录，而是保存在 exe 旁的 `data\` 目录。
+
+### 打包命令（onedir 目录模式，启动较快）
+
+```powershell
+python -m PyInstaller --noconfirm --clean --windowed `
+    --name TodoList `
+    --distpath dist\TodoList-onedir `
+    --workpath build\onedir `
+    --specpath build\onedir `
+    main.py
+```
+
+产物位置：
+
+```
+dist\TodoList-onedir\TodoList\TodoList.exe
+```
+
+可将整个 `TodoList` 文件夹复制/压缩分发到其他 Windows 机器，无需安装 Python。
 
 参数说明：
 
@@ -270,14 +311,6 @@ pyinstaller --noconfirm --clean --windowed ^
 | `--name` | 指定产物名称 |
 | `--clean` | 构建前清理缓存 |
 | `--noconfirm` | 无需交互确认 |
-
-### 产物位置
-
-```
-dist\TodoList-onedir\TodoList\TodoList.exe
-```
-
-可将整个 `TodoList` 文件夹复制/压缩分发到其他 Windows 机器，无需安装 Python。
 
 ---
 
@@ -334,10 +367,10 @@ python main.py
 ## 常见问题
 
 **Q：双击 exe 没反应？**  
-A：确保 `TodoList.exe` 与 `_internal` 目录在同一文件夹下，勿单独移动 exe。
+A：如果使用目录版，确保 `TodoList.exe` 与 `_internal` 目录在同一文件夹下，勿单独移动 exe；如果使用单文件版，确认只复制了 `TodoList-onefile.exe`，并将其放在有写入权限的目录。单文件版首次启动需要解压，等待几秒后再观察。
 
 **Q：任务数据保存在哪里？**  
-A：exe 所在目录的 `data\todos.db` 文件。
+A：exe 所在目录的 `data\todos.db` 文件。单文件 exe 本身不包含任务数据，删除或替换 exe 不会删除旁边的数据库，但移动 exe 时若想保留任务，应同时移动其 `data` 目录。
 
 **Q：导出 CSV 后 Excel 打开出现乱码？**  
 A：不会，导出使用 UTF-8 + BOM 编码，Excel 2016+ 可正确识别。
