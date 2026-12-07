@@ -30,7 +30,7 @@ class Todo(object):
         任务逻辑删除时间戳（Unix 时间戳，秒级），未删除时为 None。
     """
 
-    def __init__(self, text="", done=False, id=None, created_at=None, updated_at=None, deleted=False, deleted_at=None):
+    def __init__(self, text="", done=False, id=None, created_at=None, updated_at=None, deleted=False, deleted_at=None, is_recurring=False, recurrence_type=None, interval=1):
         """
         初始化任务对象。
 
@@ -50,6 +50,12 @@ class Todo(object):
             是否已逻辑删除标记，默认为 False。
         deleted_at : float, optional
             逻辑删除时间戳，未删除时为 None。
+        is_recurring : bool, optional
+            是否为周期性任务，默认为 False。
+        recurrence_type : str, optional
+            重复类型 (例如: "Daily", "Weekly", "Monthly")。
+        interval : int, optional
+            重复间隔（天/周/月），默认为 1。
         """
         now = time.time()
         self.id = id if id else str(uuid.uuid4())
@@ -59,6 +65,9 @@ class Todo(object):
         self.created_at = created_at if created_at else now
         self.updated_at = updated_at if updated_at else now
         self.deleted_at = deleted_at
+        self.is_recurring = bool(is_recurring)
+        self.recurrence_type = recurrence_type
+        self.interval = interval if isinstance(interval, int) and interval > 0 else 1
 
     def mark_done(self, done=True):
         """
