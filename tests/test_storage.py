@@ -11,11 +11,13 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from src.models import Todo
 from src.storage import (
     DEFAULT_TRASH_RETENTION_DAYS,
     DatabaseTransferError,
+    DataExportError,
     TodoStorage,
 )
 
@@ -249,6 +251,71 @@ class TrashLifecycleTest(TodoStorageTestCase):
         self.assertNotIn(deleted.text, csv_content)
         self.assertIn(visible.text, text_content)
         self.assertNotIn(deleted.text, text_content)
+
+    def test_empty_database_exports_header_and_empty_state(self):
+        """空清单不是错误：CSV/TXT 均应生成文件并返回 0。"""
+        csv_path = os.path.join(self.temp_dir.name, "empty.csv")
+        txt_path = os.path.join(self.temp_dir.name, "empty.txt")
+
+        self.assertEqual(self.storage.export_to_csv(csv_path), 0)
+        self.assertEqual(self.storage.export_to_text(txt_path), 0)
+        self.assertTrue(os.path.isfile(csv_path))
+        self.assertTrue(os.path.isfile(txt_path))
+        with open(txt_path, "r", encoding="utf-8") as fp:
+            self.assertIn("暂无任务", fp.read())
+
+    def test_export_read_failure_raises_instead_of_returning_empty(self):
+        """数据库查询失败必须抛出导出异常，不能被当成空清单。"""
+        self._make_todo("不应被忽略")
+        with mock.patch.object(
+            self.storage, "_connect", side_effect=sqlite3.OperationalError("模拟读取失败")
+        ):
+            for export_method in (
+                self.storage.export_to_csv,
+                self.storage.export_to_text,
+            ):
+                with self.subTest(method=export_method.__name__):
+                    with self.assertRaises(DataExportError) as context:
+                        export_method(
+                            os.path.join(self.temp_dir.name, "read_failure.out")
+                        )
+                    self.assertIn("读取任务数据库失败", str(context.exception))
+
+    def test_export_invalid_timestamp_raises_before_writing(self):
+        """异常时间戳应在写文件前被拒绝，避免转换崩溃和不完整导出。"""
+        todo = self._make_todo("异常时间")
+        self._execute(
+            "UPDATE todos SET created_at = ? WHERE id = ?",
+            ("not-a-timestamp", todo.id),
+        )
+        target = os.path.join(self.temp_dir.name, "invalid_time.txt")
+
+        with self.assertRaises(DataExportError) as context:
+            self.storage.export_to_text(target)
+
+        self.assertIn("创建时间", str(context.exception))
+        self.assertFalse(os.path.exists(target))
+
+    def test_export_write_failure_preserves_existing_file(self):
+        """写入/替换失败应抛出异常，并保留用户已有的目标文件。"""
+        self._make_todo("有效任务")
+        target = os.path.join(self.temp_dir.name, "existing.csv")
+        original_content = "OLD-EXPORT-CONTENT"
+        with open(target, "w", encoding="utf-8") as fp:
+            fp.write(original_content)
+
+        with mock.patch("src.storage.os.replace", side_effect=OSError("模拟占用")):
+            with self.assertRaises(DataExportError) as context:
+                self.storage.export_to_csv(target)
+
+        self.assertIn("写入导出文件失败", str(context.exception))
+        with open(target, "r", encoding="utf-8") as fp:
+            self.assertEqual(fp.read(), original_content)
+        temporary_files = [
+            name for name in os.listdir(self.temp_dir.name)
+            if name.startswith(".todo_export_")
+        ]
+        self.assertEqual(temporary_files, [])
 
 
 class PermanentCleanupTest(TodoStorageTestCase):
@@ -677,6 +744,135 @@ class DatabaseTransferTest(TodoStorageTestCase):
 
         self.assertEqual(result["inserted"], 1)
         self.assertEqual(self.storage.load()[0].id, "legacy-merge")
+
+    def test_invalid_source_rows_are_rejected_before_backup_or_import(self):
+        """非法状态、时间、正文和 ID 应在预览及两种导入入口被拒绝。
+
+        每个子用例使用独立源文件，但共享当前库；全部断言完成后再统一检查
+        当前任务和备份目录，确保任何非法源都没有触发备份或写入。
+        """
+        current = self._make_todo("本机任务")
+        invalid_cases = [
+            (
+                "done = 2",
+                "UPDATE todos SET done = 2",
+                "完成状态",
+            ),
+            (
+                "deleted = 2",
+                "UPDATE todos SET deleted = 2",
+                "删除状态",
+            ),
+            (
+                "created_at text",
+                "UPDATE todos SET created_at = 'not-a-time'",
+                "创建时间",
+            ),
+            (
+                "updated_at infinite",
+                "UPDATE todos SET updated_at = ?",
+                "更新时间",
+            ),
+            (
+                "blob text",
+                "UPDATE todos SET text = zeroblob(4)",
+                "任务内容",
+            ),
+            (
+                "blank id",
+                "UPDATE todos SET id = '   '",
+                "任务 ID",
+            ),
+            (
+                "trashed invalid deleted_at",
+                "UPDATE todos SET deleted = 1, deleted_at = 'bad'",
+                "删除时间",
+            ),
+        ]
+
+        for name, sql, expected_message in invalid_cases:
+            with self.subTest(case=name):
+                source, source_path = self._other_storage(
+                    "invalid_{0}.db".format(name.replace(" ", "_"))
+                )
+                source.add_todo(Todo(text="待校验"))
+                params = (float("inf"),) if "?" in sql else ()
+                with self._raw_connection(source_path) as conn:
+                    conn.execute(sql, params)
+
+                with self.assertRaises(DatabaseTransferError) as context:
+                    self.storage.inspect_database_file(source_path)
+                self.assertIn(expected_message, str(context.exception))
+
+                with self.assertRaises(DatabaseTransferError):
+                    self.storage.import_database(source_path)
+                with self.assertRaises(DatabaseTransferError):
+                    self.storage.merge_database(source_path)
+
+        self.assertEqual(
+            [item.id for item in self.storage.load()], [current.id]
+        )
+        self.assertEqual(self._backup_files(), [])
+
+    def test_active_deleted_at_is_normalized_by_replace_and_merge(self):
+        """活动记录残留的删除时间可安全清理，两种导入均不应保留歧义。"""
+        for mode in ("replace", "merge"):
+            with self.subTest(mode=mode):
+                local = self._make_todo("本机_{0}".format(mode))
+                source, source_path = self._other_storage(
+                    "active_deleted_at_{0}.db".format(mode)
+                )
+                source_todo = Todo(text="源库_{0}".format(mode))
+                source.add_todo(source_todo)
+                with self._raw_connection(source_path) as conn:
+                    conn.execute(
+                        "UPDATE todos SET deleted = 0, deleted_at = 'stale' WHERE id = ?",
+                        (source_todo.id,),
+                    )
+
+                if mode == "replace":
+                    self.storage.import_database(source_path)
+                else:
+                    self.storage.merge_database(source_path)
+
+                with self._raw_connection() as conn:
+                    row = conn.execute(
+                        "SELECT deleted_at FROM todos WHERE id = ?",
+                        (source_todo.id,),
+                    ).fetchone()
+                self.assertIsNone(row[0])
+                if mode == "merge":
+                    self.assertIn(
+                        local.id, [item.id for item in self.storage.load()]
+                    )
+                # 清理本轮子任务，避免影响下一种模式的数量与重复 ID。
+                self.storage.hard_delete_todos([
+                    item.id for item in self.storage.load_deleted()
+                ])
+                with self._raw_connection() as conn:
+                    conn.execute("DELETE FROM todos")
+
+    def test_duplicate_source_ids_are_rejected(self):
+        """绕过主键构造的重复 ID 应被逐行扫描发现并拒绝导入。"""
+        source_path = os.path.join(self.temp_dir.name, "duplicate_ids.db")
+        with self._raw_connection(source_path) as conn:
+            conn.execute(
+                "CREATE TABLE todos ("
+                "id TEXT, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, "
+                "deleted INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, "
+                "updated_at REAL NOT NULL, deleted_at REAL)"
+            )
+            for _ in range(2):
+                conn.execute(
+                    "INSERT INTO todos "
+                    "(id, text, done, deleted, created_at, updated_at, deleted_at) "
+                    "VALUES ('same-id', '重复', 0, 0, ?, ?, NULL)",
+                    (self.now, self.now),
+                )
+
+        with self.assertRaises(DatabaseTransferError) as context:
+            self.storage.inspect_database_file(source_path)
+        self.assertIn("重复任务 ID", str(context.exception))
 
     def test_merge_failure_rolls_back_all_rows(self):
         """合并中途发生数据库错误时，已插入的前序任务也必须回滚。"""

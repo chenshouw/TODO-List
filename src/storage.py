@@ -26,7 +26,11 @@
 """
 
 import contextlib
+import csv
 import datetime
+import hashlib
+import json
+import math
 import os
 import pathlib
 import sqlite3
@@ -50,6 +54,14 @@ class DatabaseTransferError(Exception):
 
     异常消息为中文，界面可直接显示给用户；原始 SQLite 异常通过
     ``raise ... from exc`` 保留，便于开发排查。
+    """
+
+
+class DataExportError(Exception):
+    """
+    CSV/TXT 清单读取或写入失败时抛出的可展示异常。
+
+    空清单不是错误：导出方法仍会生成只含表头或空状态说明的文件，并返回 0。
     """
 
 
@@ -102,6 +114,226 @@ def _row_to_todo(row):
         deleted=bool(row["deleted"]),
         deleted_at=row["deleted_at"],
     )
+
+
+def _record_location(row, row_number):
+    """
+    生成导入校验错误中的记录位置，便于用户定位问题数据。
+
+    Parameters
+    ----------
+    row : dict or sqlite3.Row
+        待校验的任务行。
+    row_number : int
+        记录在源库扫描顺序中的序号，从 1 开始。
+
+    Returns
+    -------
+    str
+        类似“第 2 条记录（任务 ID：xxx）”的中文位置描述。
+    """
+    location = "第 {0} 条记录".format(row_number)
+    try:
+        task_id = row["id"]
+    except (IndexError, KeyError, TypeError):
+        task_id = None
+    if task_id is not None:
+        location += "（任务 ID：{0}）".format(str(task_id)[:80])
+    return location
+
+
+def _validate_flag_value(value, field_name, location):
+    """
+    校验 done/deleted 标志必须能明确解释为整数 0 或 1。
+
+    SQLite 的动态类型允许把 2、普通文本等写入 INTEGER 列；这些值既不会
+    被 ``= 0`` 查到，也不会被 ``= 1`` 查到，因此不能进入导入流程。
+    字符串 ``"0"`` / ``"1"`` 同样拒绝，避免静默改变源数据语义。
+
+    Parameters
+    ----------
+    value : Any
+        数据库中的原始标志值。
+    field_name : str
+        字段中文名，用于生成错误消息。
+    location : str
+        记录位置描述。
+
+    Returns
+    -------
+    int
+        规范化后的 0 或 1。
+
+    Raises
+    ------
+    DatabaseTransferError
+        值不是数值 0/1、为布尔值或无法转换为有限数值时抛出。
+    """
+    valid = not isinstance(value, bool) and isinstance(value, (int, float))
+    if valid:
+        try:
+            numeric = float(value)
+            valid = math.isfinite(numeric) and numeric in (0.0, 1.0)
+        except (OverflowError, ValueError):
+            valid = False
+    if not valid:
+        raise DatabaseTransferError(
+            "{0}的{1}值无效：{2!r}；该字段必须为 0 或 1。".format(
+                location, field_name, value
+            )
+        )
+    return int(value)
+
+
+def _validate_timestamp_value(value, field_name, location, allow_none=False):
+    """
+    校验时间戳是可转换为本地日期的有限数值。
+
+    Parameters
+    ----------
+    value : Any
+        数据库中的原始时间戳。
+    field_name : str
+        字段中文名，用于生成错误消息。
+    location : str
+        记录位置描述。
+    allow_none : bool, optional
+        是否允许 None；仅 deleted_at 允许为空，默认 False。
+
+    Returns
+    -------
+    float or None
+        规范化后的 Unix 时间戳；允许为空且原值为 None 时返回 None。
+
+    Raises
+    ------
+    DatabaseTransferError
+        时间戳缺失、不是数值、非有限值或超出当前平台日期支持范围时抛出。
+    """
+    if value is None and allow_none:
+        return None
+    valid = not isinstance(value, bool) and isinstance(value, (int, float))
+    if valid:
+        try:
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                raise ValueError("时间戳不是有限数值")
+            # 仅做转换验证，不改变时区；显示时仍沿用应用原有本地时间逻辑。
+            datetime.datetime.fromtimestamp(numeric)
+            return numeric
+        except (OverflowError, OSError, TypeError, ValueError) as exc:
+            raise DatabaseTransferError(
+                "{0}的{1}无效：{2!r}；请修复源数据库中的时间字段。".format(
+                    location, field_name, value
+                )
+            ) from exc
+    raise DatabaseTransferError(
+        "{0}的{1}无效：{2!r}；该字段必须是 Unix 时间戳数值{3}。".format(
+            location,
+            field_name,
+            value,
+            "或 NULL" if allow_none else "",
+        )
+    )
+
+
+def _source_rows_fingerprint(rows):
+    """
+    为已校验的源任务行生成稳定内容指纹。
+
+    用于整库替换前比较“预览时的源库”和“实际复制的暂存副本”。只比较数量
+    会漏掉同数量下的正文、状态或时间变化，因此对排序后的完整规范化记录
+    计算 SHA-256。
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        :func:`_validate_todo_row` 返回的规范化记录。
+
+    Returns
+    -------
+    str
+        64 位十六进制 SHA-256 摘要；空任务集也有确定的摘要。
+    """
+    canonical_rows = sorted(rows, key=lambda row: row["id"])
+    payload = json.dumps(
+        canonical_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _validate_todo_row(row, row_number):
+    """
+    校验并规范化一条待导入或导出的任务记录。
+
+    除检查字段存在性外，还检查正文、ID、状态值和时间戳，防止结构合法但
+    内容异常的数据在导入后“消失”，或在 CSV/TXT 导出、日期分组时崩溃。
+
+    Parameters
+    ----------
+    row : dict or sqlite3.Row
+        包含 id、text、done、created_at、updated_at、deleted、deleted_at。
+    row_number : int
+        记录扫描序号，从 1 开始，仅用于错误定位。
+
+    Returns
+    -------
+    dict
+        包含规范化字段的新字典。活动记录的 deleted_at 会统一置为 None；
+        回收站记录的 deleted_at 保留 None，以兼容历史数据。
+
+    Raises
+    ------
+    DatabaseTransferError
+        任一必填字段缺失或值不符合要求时抛出，消息包含记录位置和字段名。
+    """
+    location = _record_location(row, row_number)
+    values = {}
+    for field in ("id", "text", "done", "created_at", "updated_at", "deleted", "deleted_at"):
+        try:
+            values[field] = row[field]
+        except (IndexError, KeyError, TypeError) as exc:
+            raise DatabaseTransferError(
+                "{0}缺少必要字段 {1}。".format(location, field)
+            ) from exc
+
+    task_id = values["id"]
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise DatabaseTransferError(
+            "{0}的任务 ID 为空或不是文本。".format(location)
+        )
+    text = values["text"]
+    if not isinstance(text, str) or not text.strip():
+        raise DatabaseTransferError(
+            "{0}的任务内容为空或不是文本。".format(location)
+        )
+
+    done = _validate_flag_value(values["done"], "完成状态 done", location)
+    deleted = _validate_flag_value(values["deleted"], "删除状态 deleted", location)
+    created_at = _validate_timestamp_value(
+        values["created_at"], "创建时间 created_at", location
+    )
+    updated_at = _validate_timestamp_value(
+        values["updated_at"], "更新时间 updated_at", location
+    )
+    if deleted == 0:
+        # 活动任务不应携带删除时间；无论原值是否有效都统一清理，避免后续
+        # 恢复、保留期统计歧义，也不因这项可安全修复的历史残留拒绝导入。
+        deleted_at = None
+    else:
+        deleted_at = _validate_timestamp_value(
+            values["deleted_at"], "删除时间 deleted_at", location, allow_none=True
+        )
+
+    return {
+        "id": task_id,
+        "text": text,
+        "done": done,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "deleted": deleted,
+        "deleted_at": deleted_at,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +425,9 @@ class TodoStorage(object):
                 "UPDATE todos SET deleted_at = COALESCE(updated_at, created_at) "
                 "WHERE deleted = 1 AND deleted_at IS NULL"
             )
+            # 活动记录残留的删除时间没有业务意义，统一清空；合并导入也使用
+            # 相同规范化规则，避免两种导入方式产生不同的恢复/清理行为。
+            conn.execute("UPDATE todos SET deleted_at = NULL WHERE deleted = 0")
 
             # 建索引必须放在新增字段之后，保证旧库也能创建 deleted_at 索引。
             for sql in self._CREATE_INDEX_SQLS:
@@ -823,6 +1058,53 @@ class TodoStorage(object):
                 except OSError:
                     pass
 
+    def _read_validated_source_rows(self, conn, columns):
+        """
+        从源数据库读取全部任务并逐行校验，同时拒绝重复任务 ID。
+
+        Parameters
+        ----------
+        conn : sqlite3.Connection
+            已打开的源数据库连接，需将 row_factory 设置为 sqlite3.Row。
+        columns : iterable of str
+            源库 ``todos`` 表实际拥有的列名。
+
+        Returns
+        -------
+        list of dict
+            规范化后的任务记录，字段与 :func:`_validate_todo_row` 相同。
+
+        Raises
+        ------
+        DatabaseTransferError
+            任一行数据无效或同一任务 ID 出现多次时抛出。
+        sqlite3.Error
+            查询源库失败时向上抛出，由调用方包装为迁移异常。
+        """
+        column_set = set(columns)
+        deleted_select = "deleted" if "deleted" in column_set else "0"
+        deleted_at_select = "deleted_at" if "deleted_at" in column_set else "NULL"
+        rows = conn.execute(
+            "SELECT id, text, done, {0} AS deleted, created_at, updated_at, "
+            "{1} AS deleted_at FROM todos".format(deleted_select, deleted_at_select)
+        ).fetchall()
+
+        validated_rows = []
+        first_row_by_id = {}
+        for row_number, raw_row in enumerate(rows, 1):
+            row = _validate_todo_row(raw_row, row_number)
+            task_id = row["id"]
+            if task_id in first_row_by_id:
+                raise DatabaseTransferError(
+                    "源数据库中存在重复任务 ID：{0}（第 {1} 条与第 {2} 条）。"
+                    "请先修复源库主键或重复记录后再导入。".format(
+                        task_id[:80], first_row_by_id[task_id], row_number
+                    )
+                )
+            first_row_by_id[task_id] = row_number
+            validated_rows.append(row)
+        return validated_rows
+
     def inspect_database_file(self, file_path):
         """
         只读校验数据库文件并统计其中的任务。
@@ -884,17 +1166,13 @@ class TodoStorage(object):
 
             has_deleted = "deleted" in columns
             has_deleted_at = "deleted_at" in columns
-            deleted_expr = "deleted" if has_deleted else "0"
-            row = conn.execute(
-                "SELECT COUNT(*) AS total, "
-                "SUM(CASE WHEN {0} = 0 THEN 1 ELSE 0 END) AS active, "
-                "SUM(CASE WHEN {0} = 1 THEN 1 ELSE 0 END) AS deleted "
-                "FROM todos".format(deleted_expr)
-            ).fetchone()
-
-            source_ids = {
-                row[0] for row in conn.execute("SELECT id FROM todos").fetchall()
-            }
+            # 不能只依赖 COUNT/SUM：异常状态值会让预览总数与实际可导入数
+            # 不一致，因此这里完整读取并校验每一行后再统计。
+            source_rows = self._read_validated_source_rows(conn, columns)
+            source_ids = {row["id"] for row in source_rows}
+            total = len(source_rows)
+            deleted = sum(1 for row in source_rows if row["deleted"] == 1)
+            active = total - deleted
             duplicate_ids = 0
             if source_ids:
                 # 重复数必须查询“当前库”，不能在源库连接中自连接 main.todos。
@@ -913,9 +1191,6 @@ class TodoStorage(object):
                         "INNER JOIN temp._transfer_ids AS s ON s.id = t.id"
                     ).fetchone()[0]
 
-            total = row["total"] if row and row["total"] is not None else 0
-            deleted = row["deleted"] if row and row["deleted"] is not None else 0
-            active = row["active"] if row and row["active"] is not None else 0
             return {
                 "path": path,
                 "total": total,
@@ -923,7 +1198,11 @@ class TodoStorage(object):
                 "deleted": deleted,
                 "duplicate_ids": duplicate_ids,
                 "legacy_schema": not (has_deleted and has_deleted_at),
+                "fingerprint": _source_rows_fingerprint(source_rows),
             }
+        except DatabaseTransferError:
+            # 行校验错误已经包含具体记录和字段，不应再被包装成 SQLite 读取失败。
+            raise
         except sqlite3.Error as exc:
             raise DatabaseTransferError(
                 "无法读取数据库文件，请确认它是本应用导出的有效 .db 文件。\n"
@@ -1052,6 +1331,13 @@ class TodoStorage(object):
             os.close(fd)
             # 先复制到同目录，确保 os.replace 是同盘原子操作。
             self._copy_database_atomically(source_path, staged_path)
+            # 源文件可能在预览后被替换；替换前对即将落盘的副本再校验一次，
+            # 防止非法状态或时间戳绕过最初的选择检查。
+            staged_info = self.inspect_database_file(staged_path)
+            if staged_info["fingerprint"] != info["fingerprint"]:
+                raise DatabaseTransferError(
+                    "源数据库在导入过程中发生了变化，请重新选择文件后再试。"
+                )
 
             # 将当前库可能存在的 WAL 合并回主库，再关闭所有连接。
             with self._connect() as conn:
@@ -1096,36 +1382,36 @@ class TodoStorage(object):
 
     def _read_source_rows_for_merge(self, source_path):
         """
-        读取源库任务原始行，兼容缺少删除字段的旧数据库。
+        读取并校验源库任务，兼容缺少删除字段的旧数据库。
+
+        通常 :meth:`merge_database` 已先调用 :meth:`inspect_database_file`；
+        本方法会在独立连接中再次校验，避免源文件在两步之间被外部程序替换
+        后绕过数据检查。
 
         Parameters
         ----------
         source_path : str
-            已通过 :meth:`inspect_database_file` 校验的源数据库路径。
+            已通过结构检查的源数据库路径。
 
         Returns
         -------
         list of dict
-            每行包含 id、text、done、deleted、created_at、updated_at、deleted_at。
+            规范化后的任务记录，字段与 :func:`_validate_todo_row` 相同。
 
         Raises
         ------
+        DatabaseTransferError
+            任一行数据无效或存在重复 ID 时抛出。
         sqlite3.Error
             查询失败时抛出，由合并方法统一转换。
         """
         conn = sqlite3.connect(source_path)
         conn.row_factory = sqlite3.Row
         try:
-            columns = {
+            columns = [
                 row[1] for row in conn.execute("PRAGMA table_info(todos)").fetchall()
-            }
-            deleted_select = "deleted" if "deleted" in columns else "0"
-            deleted_at_select = "deleted_at" if "deleted_at" in columns else "NULL"
-            rows = conn.execute(
-                "SELECT id, text, done, {0} AS deleted, created_at, updated_at, "
-                "{1} AS deleted_at FROM todos".format(deleted_select, deleted_at_select)
-            ).fetchall()
-            return [dict(row) for row in rows]
+            ]
+            return self._read_validated_source_rows(conn, columns)
         finally:
             conn.close()
 
@@ -1159,8 +1445,14 @@ class TodoStorage(object):
         info = self.inspect_database_file(source_path)
         try:
             source_rows = self._read_source_rows_for_merge(os.path.abspath(source_path))
+        except DatabaseTransferError:
+            raise
         except sqlite3.Error as exc:
             raise DatabaseTransferError("读取源数据库任务失败：{0}".format(exc)) from exc
+        if _source_rows_fingerprint(source_rows) != info["fingerprint"]:
+            raise DatabaseTransferError(
+                "源数据库在导入过程中发生了变化，请重新选择文件后再试。"
+            )
         backup_path = self.backup_database("before_merge")
 
         inserted = 0
@@ -1276,9 +1568,109 @@ class TodoStorage(object):
     # 导出功能
     # ------------------------------------------------------------------
 
+    def _load_validated_active_rows_for_export(self):
+        """
+        严格读取任务并返回活动记录，供 CSV/TXT 导出使用。
+
+        普通 :meth:`load` 为保证主窗口可用会吞掉查询异常并返回空列表，但
+        导出不能把“读取失败”误当成“没有任务”。这里直接使用独立连接读取
+        全部记录并校验，再过滤活动任务；这样 ``deleted = 2`` 等既不在主列表
+        也不在回收站的异常状态不会被当作“不存在”而静默忽略。
+
+        Returns
+        -------
+        list of dict
+            按创建时间倒序排列的规范化活动任务记录。
+
+        Raises
+        ------
+        DataExportError
+            数据库查询失败或存在无法安全导出的异常记录时抛出。
+        """
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, done, deleted, created_at, updated_at, deleted_at "
+                    "FROM todos ORDER BY created_at DESC"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise DataExportError("读取任务数据库失败：{0}".format(exc)) from exc
+
+        validated = []
+        for index, row in enumerate(rows, 1):
+            try:
+                normalized = _validate_todo_row(row, index)
+            except DatabaseTransferError as exc:
+                raise DataExportError(
+                    "任务数据异常，已停止导出，避免生成不完整清单。\n{0}".format(exc)
+                ) from exc
+            if normalized["deleted"] == 0:
+                validated.append(normalized)
+        return validated
+
+    def _write_text_export_atomically(self, file_path, encoding, writer):
+        """
+        将清单写入目标同目录的临时文件，成功后再原子替换目标。
+
+        这样可避免写入中途失败留下半个 CSV/TXT，也不会直接截断用户已有的
+        导出文件。临时文件与目标位于同一目录，保证 ``os.replace`` 为同盘
+        原子操作；失败时清理临时文件并抛出可展示异常。
+
+        Parameters
+        ----------
+        file_path : str
+            用户选择的最终导出路径。
+        encoding : str
+            文本编码，例如 ``utf-8-sig`` 或 ``utf-8``。
+        writer : callable
+            接收已打开的文本文件对象并写入内容的回调。
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        DataExportError
+            目标为空、路径是目录、临时文件创建/写入/替换失败时抛出。
+        """
+        if not file_path:
+            raise DataExportError("未选择导出文件路径。")
+        target = os.path.abspath(file_path)
+        if os.path.isdir(target):
+            raise DataExportError("导出目标是文件夹，请选择具体的文件名。")
+        target_dir = os.path.dirname(target)
+        if target_dir and not os.path.isdir(target_dir):
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+            except OSError as exc:
+                raise DataExportError("无法创建导出目录：{0}".format(exc)) from exc
+
+        temp_path = None
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix=".todo_export_", suffix=".tmp", dir=target_dir
+            )
+            with os.fdopen(fd, "w", encoding=encoding, newline="") as fp:
+                writer(fp)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(temp_path, target)
+            temp_path = None
+        except (OSError, TypeError, ValueError, csv.Error) as exc:
+            raise DataExportError(
+                "写入导出文件失败：{0}\n目标路径：{1}".format(exc, target)
+            ) from exc
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+
     def export_to_csv(self, file_path):
         """
-        将当前所有任务导出为 CSV 文件（排除已逻辑删除的）。
+        将当前所有活动任务导出为 CSV 文件（排除已逻辑删除的）。
 
         CSV 列顺序与表头：序号, 状态, 内容, 创建时间, 最后更新时间。
         默认使用 UTF-8 + BOM 编码，保证 Excel 打开不乱码。
@@ -1291,39 +1683,37 @@ class TodoStorage(object):
         Returns
         -------
         int
-            成功导出的任务行数（不含表头行）；失败时返回 0。
-        """
-        import csv
-        import datetime
+            成功导出的任务行数（不含表头行）；空清单返回 0。
 
-        todos = self.load()
-        if not todos:
-            try:
-                # 空数据仍然写表头，让用户知道导出成功
-                with open(file_path, "w", encoding="utf-8-sig", newline="") as fp:
-                    writer = csv.writer(fp)
-                    writer.writerow(["序号", "状态", "内容", "创建时间", "最后更新时间"])
-                return 0
-            except OSError as exc:
-                print("写入 CSV 失败：{0}".format(exc))
-                return 0
-        try:
-            with open(file_path, "w", encoding="utf-8-sig", newline="") as fp:
-                writer = csv.writer(fp)
-                writer.writerow(["序号", "状态", "内容", "创建时间", "最后更新时间"])
-                for idx, todo in enumerate(todos, 1):
-                    status = "已完成" if todo.done else "未完成"
-                    created = datetime.datetime.fromtimestamp(todo.created_at).strftime("%Y-%m-%d %H:%M:%S")
-                    updated = datetime.datetime.fromtimestamp(todo.updated_at).strftime("%Y-%m-%d %H:%M:%S")
-                    writer.writerow([idx, status, todo.text, created, updated])
-            return len(todos)
-        except OSError as exc:
-            print("写入 CSV 失败：{0}".format(exc))
-            return 0
+        Raises
+        ------
+        DataExportError
+            数据库读取、数据校验或文件写入失败时抛出，不再以返回 0 表示失败。
+        """
+        todos = self._load_validated_active_rows_for_export()
+
+        def write_rows(fp):
+            """写入 CSV 表头和当前任务行；由原子写入辅助函数调用。"""
+            writer = csv.writer(fp)
+            writer.writerow(["序号", "状态", "内容", "创建时间", "最后更新时间"])
+            for idx, todo in enumerate(todos, 1):
+                status = "已完成" if todo["done"] else "未完成"
+                created = datetime.datetime.fromtimestamp(
+                    todo["created_at"]
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                updated = datetime.datetime.fromtimestamp(
+                    todo["updated_at"]
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                writer.writerow([
+                    idx, status, todo["text"], created, updated
+                ])
+
+        self._write_text_export_atomically(file_path, "utf-8-sig", write_rows)
+        return len(todos)
 
     def export_to_text(self, file_path):
         """
-        将当前所有任务导出为纯文本清单（排除已逻辑删除的），采用更直观的人类可读格式。
+        将当前所有活动任务导出为纯文本清单（排除已逻辑删除的）。
 
         文本包含整体统计信息以及每条任务的状态标记与时间信息。
 
@@ -1335,47 +1725,57 @@ class TodoStorage(object):
         Returns
         -------
         int
-            成功导出的任务行数；失败时返回 0。
+            成功导出的任务行数；空清单返回 0。
+
+        Raises
+        ------
+        DataExportError
+            数据库读取、统计、数据校验或文件写入失败时抛出。
         """
-        import datetime
+        todos = self._load_validated_active_rows_for_export()
+        total = len(todos)
+        done_count = sum(1 for todo in todos if todo["done"])
+        active_count = total - done_count
 
-        todos = self.load()
-        stats = self.count_stats()
-        try:
-            with open(file_path, "w", encoding="utf-8") as fp:
-                # 标题
-                now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                fp.write("我的待办清单\n")
-                fp.write("导出时间：{0}\n".format(now))
-                fp.write("共 {0} 项 · 未完成 {1} · 已完成 {2}\n".format(
-                    stats["total"], stats["active"], stats["done"]))
-                fp.write("-" * 40 + "\n\n")
+        def write_rows(fp):
+            """写入统计信息和分组任务；所有数据均已在写文件前完成校验。"""
+            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            fp.write("我的待办清单\n")
+            fp.write("导出时间：{0}\n".format(now))
+            fp.write("共 {0} 项 · 未完成 {1} · 已完成 {2}\n".format(
+                total, active_count, done_count))
+            fp.write("-" * 40 + "\n\n")
 
-                if not todos:
-                    fp.write("（暂无任务）\n")
-                    return 0
+            if not todos:
+                fp.write("（暂无任务）\n")
+                return
 
-                # 未完成部分
-                active_items = [t for t in todos if not t.done]
-                done_items = [t for t in todos if t.done]
-                if active_items:
-                    fp.write("【未完成】\n")
-                    for idx, todo in enumerate(active_items, 1):
-                        t = datetime.datetime.fromtimestamp(todo.created_at).strftime("%Y-%m-%d %H:%M")
-                        fp.write("  {0}. {1}  ({2})\n".format(idx, todo.text, t))
-                    fp.write("\n")
+            active_items = [todo for todo in todos if not todo["done"]]
+            done_items = [todo for todo in todos if todo["done"]]
+            if active_items:
+                fp.write("【未完成】\n")
+                for idx, todo in enumerate(active_items, 1):
+                    created = datetime.datetime.fromtimestamp(
+                        todo["created_at"]
+                    ).strftime("%Y-%m-%d %H:%M")
+                    fp.write("  {0}. {1}  ({2})\n".format(
+                        idx, todo["text"], created
+                    ))
+                fp.write("\n")
 
-                if done_items:
-                    fp.write("【已完成】\n")
-                    for idx, todo in enumerate(done_items, 1):
-                        t = datetime.datetime.fromtimestamp(todo.updated_at).strftime("%Y-%m-%d %H:%M")
-                        fp.write("  {0}. [v] {1}  ({2})\n".format(idx, todo.text, t))
-                    fp.write("\n")
+            if done_items:
+                fp.write("【已完成】\n")
+                for idx, todo in enumerate(done_items, 1):
+                    updated = datetime.datetime.fromtimestamp(
+                        todo["updated_at"]
+                    ).strftime("%Y-%m-%d %H:%M")
+                    fp.write("  {0}. [v] {1}  ({2})\n".format(
+                        idx, todo["text"], updated
+                    ))
+                fp.write("\n")
 
-            return len(todos)
-        except OSError as exc:
-            print("写入文本文件失败：{0}".format(exc))
-            return 0
+        self._write_text_export_atomically(file_path, "utf-8", write_rows)
+        return len(todos)
 
     # ------------------------------------------------------------------
     # 向后兼容的 save 方法（外部若仍有直接调用 save 也能工作）

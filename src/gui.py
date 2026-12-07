@@ -42,6 +42,7 @@ from .models import Todo
 from .storage import (
     DEFAULT_TRASH_RETENTION_DAYS,
     DatabaseTransferError,
+    DataExportError,
     TodoStorage,
 )
 
@@ -1895,14 +1896,12 @@ class TodoMainWindow(QMainWindow):
 
     def _handle_export(self):
         """
-        处理「导出清单」按钮事件：弹出文件保存对话框，
-        让用户选择导出格式（CSV 或 TXT）并导出所有任务。
-        """
-        stats = self.storage.count_stats()
-        if stats["total"] == 0:
-            QMessageBox.information(self, "提示", "当前没有任务可导出。")
-            return
+        处理「导出清单」按钮事件：选择 CSV/TXT 路径并导出全部活动任务。
 
+        空清单仍允许生成文件；只有存储层明确抛出导出异常时才提示失败。
+        不再通过返回条数和目标文件是否存在猜测导出结果，避免写入失败时
+        把已有旧文件误报为“空清单导出成功”。
+        """
         default_name = "待办清单_{0}".format(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
         default_dir = os.path.join(os.path.expanduser("~"), "Documents")
         if not os.path.isdir(default_dir):
@@ -1919,25 +1918,39 @@ class TodoMainWindow(QMainWindow):
             return
 
         ext = os.path.splitext(file_path)[1].lower()
-        if ext == ".csv":
-            count = self.storage.export_to_csv(file_path)
-            fmt = "CSV 表格"
-        elif ext == ".txt":
-            count = self.storage.export_to_text(file_path)
+        if ext == ".txt":
+            export_method = self.storage.export_to_text
             fmt = "文本文件"
         else:
-            file_path = file_path + ".csv"
-            count = self.storage.export_to_csv(file_path)
+            if ext != ".csv":
+                file_path += ".csv"
+            export_method = self.storage.export_to_csv
             fmt = "CSV 表格"
 
-        if count > 0:
-            QMessageBox.information(
-                self, "导出成功", "已成功导出 {0} 项 ({1})：\n\n{2}".format(count, fmt, file_path)
+        try:
+            count = export_method(file_path)
+        except DataExportError as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        except (OSError, TypeError, ValueError) as exc:
+            # 兼容自定义存储实现或时间字段异常，避免界面因未预期异常直接中断。
+            QMessageBox.warning(
+                self, "导出失败", "导出文件时出现问题：{0}".format(exc)
             )
-        elif count == 0 and os.path.isfile(file_path):
-            QMessageBox.information(self, "导出成功", "当前清单为空，已导出 {0}：\n\n{1}".format(fmt, file_path))
+            return
+
+        if count == 0:
+            QMessageBox.information(
+                self,
+                "导出成功",
+                "当前清单为空，已导出 {0}：\n\n{1}".format(fmt, file_path),
+            )
         else:
-            QMessageBox.warning(self, "导出失败", "导出文件时出现问题，请检查路径是否有权限写入。")
+            QMessageBox.information(
+                self,
+                "导出成功",
+                "已成功导出 {0} 项 ({1})：\n\n{2}".format(count, fmt, file_path),
+            )
 
     def _handle_clear_done(self):
         """

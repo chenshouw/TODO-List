@@ -13,12 +13,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import time
 import unittest
+from unittest import mock
 
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from src.gui import DataTransferDialog, TodoMainWindow, TrashDialog
 from src.models import Todo
-from src.storage import TodoStorage
+from src.storage import DataExportError, TodoStorage
 
 
 class GuiTestCase(unittest.TestCase):
@@ -207,6 +208,66 @@ class MainWindowTest(GuiTestCase):
         self.assertEqual(window.trash_btn.text(), "回收站")
         self.assertTrue(dialog_holder["dialog"].data_changed)
 
+    def test_export_failure_shows_warning_not_empty_success(self):
+        """存储层报告导出失败时，界面不得因旧文件存在而提示成功。"""
+        self._add_todo("有效任务")
+        window = self._create_main_window()
+        target = os.path.join(self.temp_dir.name, "existing.csv")
+        with open(target, "w", encoding="utf-8") as fp:
+            fp.write("OLD-CONTENT")
+        messages = []
+
+        original_save = QFileDialog.getSaveFileName
+        original_info = QMessageBox.information
+        original_warning = QMessageBox.warning
+        QFileDialog.getSaveFileName = staticmethod(
+            lambda *args, **kwargs: (target, "CSV 表格")
+        )
+        QMessageBox.information = staticmethod(
+            lambda *args, **kwargs: messages.append(("info", args[2]))
+        )
+        QMessageBox.warning = staticmethod(
+            lambda *args, **kwargs: messages.append(("warning", args[2]))
+        )
+        try:
+            with mock.patch.object(
+                window.storage,
+                "export_to_csv",
+                side_effect=DataExportError("模拟写入失败"),
+            ):
+                window._handle_export()
+        finally:
+            QFileDialog.getSaveFileName = original_save
+            QMessageBox.information = original_info
+            QMessageBox.warning = original_warning
+
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0][0], "warning")
+        self.assertIn("模拟写入失败", messages[0][1])
+
+    def test_empty_export_still_reports_success(self):
+        """空清单允许导出，返回 0 时应明确提示已导出空清单。"""
+        window = self._create_main_window()
+        target = os.path.join(self.temp_dir.name, "empty.csv")
+        messages = []
+
+        original_save = QFileDialog.getSaveFileName
+        original_info = QMessageBox.information
+        QFileDialog.getSaveFileName = staticmethod(
+            lambda *args, **kwargs: (target, "CSV 表格")
+        )
+        QMessageBox.information = staticmethod(
+            lambda *args, **kwargs: messages.append(args[1])
+        )
+        try:
+            window._handle_export()
+        finally:
+            QFileDialog.getSaveFileName = original_save
+            QMessageBox.information = original_info
+
+        self.assertEqual(messages, ["导出成功"])
+        self.assertTrue(os.path.isfile(target))
+
 
 class TrashDialogTest(GuiTestCase):
     """回收站表格和永久删除交互测试。"""
@@ -383,6 +444,28 @@ class DataTransferDialogTest(GuiTestCase):
         self.assertTrue(os.path.isfile(target))
         exported = TodoStorage(target)
         self.assertEqual(exported.load()[0].text, "导出任务")
+
+    def test_invalid_source_row_disables_import_and_shows_reason(self):
+        """选择含非法状态值的源库后，应显示字段原因并禁止导入。"""
+        source, source_path = self._source_storage("gui_invalid_rows.db")
+        source.add_todo(Todo(text="异常状态"))
+        with source._connect() as conn:
+            conn.execute("UPDATE todos SET done = 2")
+
+        dialog = DataTransferDialog(self.storage)
+        self.windows.append(dialog)
+        original_open = QFileDialog.getOpenFileName
+        QFileDialog.getOpenFileName = staticmethod(
+            lambda *args, **kwargs: (source_path, "SQLite 数据库")
+        )
+        try:
+            dialog._choose_source()
+        finally:
+            QFileDialog.getOpenFileName = original_open
+
+        self.assertIsNone(dialog.source_path)
+        self.assertFalse(dialog.import_btn.isEnabled())
+        self.assertIn("完成状态", dialog.preview_label.text())
 
     def test_merge_import_marks_dialog_changed(self):
         """GUI 合并导入后应更新数据库、设置 data_changed 并关闭对话框。"""
