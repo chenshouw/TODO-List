@@ -30,6 +30,8 @@ from PyQt5.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
+    QComboBox,
+    QGroupBox,
 )
 import datetime
 import math
@@ -37,7 +39,11 @@ import os
 import random
 
 from .models import Todo
-from .storage import DEFAULT_TRASH_RETENTION_DAYS, TodoStorage
+from .storage import (
+    DEFAULT_TRASH_RETENTION_DAYS,
+    DatabaseTransferError,
+    TodoStorage,
+)
 
 # 过滤模式常量，用于控制任务列表展示范围
 FILTER_ALL = "all"
@@ -825,6 +831,333 @@ class TrashDialog(QDialog):
         self._refresh()
 
 
+class DataTransferDialog(QDialog):
+    """
+    数据库迁移对话框。
+
+    提供完整数据库导出，以及“整库替换”和“按任务 ID 合并”两种导入方式。
+    所有导入在执行前展示源库统计和风险确认，存储层负责自动备份与回滚。
+    """
+
+    MODE_REPLACE = "replace"
+    MODE_MERGE = "merge"
+    DUPLICATE_SKIP = "skip"
+    DUPLICATE_OVERWRITE = "overwrite"
+
+    def __init__(self, storage, parent=None):
+        """
+        初始化数据迁移对话框。
+
+        Parameters
+        ----------
+        storage : TodoStorage
+            当前数据存储实例。
+        parent : QWidget, optional
+            父窗口对象。
+        """
+        super(DataTransferDialog, self).__init__(parent)
+        self.storage = storage
+        self.source_path = None
+        self.source_info = None
+        self.data_changed = False
+
+        self.setWindowTitle("数据迁移")
+        self.setMinimumWidth(540)
+        self.resize(580, 500)
+        self._build_ui()
+        self._apply_style()
+
+    def _build_ui(self):
+        """构建导出、导入模式、源库预览和底部操作区域。"""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("导出 / 导入数据库")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; color: #4c4fb5;")
+        layout.addWidget(title)
+
+        intro = QLabel(
+            "数据库文件包含全部任务、完成状态和回收站，可用于设备迁移或备份。\n"
+            "CSV / TXT 清单不包含回收站，不能用于完整恢复。"
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #6b7280; font-size: 12px;")
+        layout.addWidget(intro)
+
+        export_group = QGroupBox("1. 导出到另一台设备")
+        export_layout = QHBoxLayout(export_group)
+        export_hint = QLabel("将当前完整数据库保存为 .db 文件。")
+        export_hint.setWordWrap(True)
+        self.export_db_btn = QPushButton("导出数据库文件")
+        self.export_db_btn.clicked.connect(self._export_database)
+        export_layout.addWidget(export_hint, 1)
+        export_layout.addWidget(self.export_db_btn, 0)
+        layout.addWidget(export_group)
+
+        import_group = QGroupBox("2. 从数据库文件导入")
+        import_layout = QVBoxLayout(import_group)
+        import_layout.setSpacing(10)
+
+        choose_layout = QHBoxLayout()
+        self.source_label = QLabel("尚未选择数据库文件")
+        self.source_label.setWordWrap(True)
+        self.source_label.setStyleSheet("color: #6b7280;")
+        self.choose_source_btn = QPushButton("选择数据库文件")
+        self.choose_source_btn.clicked.connect(self._choose_source)
+        choose_layout.addWidget(self.source_label, 1)
+        choose_layout.addWidget(self.choose_source_btn, 0)
+        import_layout.addLayout(choose_layout)
+
+        mode_layout = QFormLayout()
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("按任务 ID 合并（保留本机独有任务）", self.MODE_MERGE)
+        self.mode_combo.addItem("整库替换（本机数据将被覆盖）", self.MODE_REPLACE)
+        self.mode_combo.currentIndexChanged.connect(self._update_mode_controls)
+        mode_layout.addRow("导入方式：", self.mode_combo)
+
+        self.duplicate_combo = QComboBox()
+        self.duplicate_combo.addItem("跳过重复 ID，保留本机记录", self.DUPLICATE_SKIP)
+        self.duplicate_combo.addItem("用导入记录覆盖同 ID 任务", self.DUPLICATE_OVERWRITE)
+        mode_layout.addRow("重复任务：", self.duplicate_combo)
+        import_layout.addLayout(mode_layout)
+
+        self.preview_label = QLabel("选择文件后，将在这里显示任务数量和重复 ID。")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setStyleSheet(
+            "background-color: #f7f7fb; border-radius: 6px; padding: 10px;"
+        )
+        import_layout.addWidget(self.preview_label)
+
+        self.import_btn = QPushButton("开始导入")
+        self.import_btn.setObjectName("dangerButton")
+        self.import_btn.setEnabled(False)
+        self.import_btn.clicked.connect(self._import_database)
+        import_layout.addWidget(self.import_btn, 0, Qt.AlignRight)
+        layout.addWidget(import_group)
+
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(self.storage.db_path)), "backups")
+        backup_label = QLabel(
+            "安全说明：每次导入前都会自动备份当前数据库到：\n{0}\n"
+            "备份不会自动删除；如导入失败，整库替换会尝试自动回滚。".format(backup_dir)
+        )
+        backup_label.setWordWrap(True)
+        backup_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        layout.addWidget(backup_label)
+
+        button_layout = QHBoxLayout()
+        button_layout.addStretch()
+        self.close_btn = QPushButton("关闭")
+        self.close_btn.clicked.connect(self.reject)
+        button_layout.addWidget(self.close_btn)
+        layout.addLayout(button_layout)
+
+        self._update_mode_controls()
+
+    def _apply_style(self):
+        """设置迁移对话框、分组框和危险操作按钮样式。"""
+        self.setStyleSheet(
+            """
+            QDialog { background-color: #f4f5fb; }
+            QGroupBox {
+                background-color: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
+                margin-top: 12px;
+                padding: 12px;
+                font-weight: 600;
+                color: #374151;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 6px;
+            }
+            QPushButton {
+                background-color: #5e60ce;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 7px 14px;
+                font-size: 12px;
+            }
+            QPushButton:hover { background-color: #4c4fb5; }
+            QPushButton:disabled { background-color: #d1d5db; color: #6b7280; }
+            QPushButton#dangerButton { background-color: #c0392b; }
+            QPushButton#dangerButton:hover { background-color: #a93226; }
+            QComboBox {
+                background-color: #ffffff;
+                border: 1px solid #d1d5db;
+                border-radius: 6px;
+                padding: 6px 10px;
+                min-height: 20px;
+            }
+            QLabel { font-size: 12px; }
+            """
+        )
+
+    def _update_mode_controls(self):
+        """整库替换时禁用重复策略，合并时允许选择跳过或覆盖。"""
+        is_merge = self.mode_combo.currentData() == self.MODE_MERGE
+        self.duplicate_combo.setEnabled(is_merge)
+        if is_merge:
+            self.import_btn.setText("开始合并")
+        else:
+            self.import_btn.setText("确认并替换数据库")
+
+    def _default_export_path(self):
+        """
+        生成带时间戳的默认导出文件路径。
+
+        Returns
+        -------
+        str
+            用户“文档”目录下的建议数据库文件名。
+        """
+        documents = os.path.join(os.path.expanduser("~"), "Documents")
+        if not os.path.isdir(documents):
+            documents = os.path.expanduser("~")
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        return os.path.join(documents, "todo_backup_{0}.db".format(timestamp))
+
+    def _export_database(self):
+        """通过文件保存对话框选择目标，并导出完整数据库。"""
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出完整数据库",
+            self._default_export_path(),
+            "SQLite 数据库 (*.db);;所有文件 (*.*)",
+        )
+        if not file_path:
+            return
+        if not os.path.splitext(file_path)[1]:
+            file_path += ".db"
+        try:
+            result = self.storage.export_database(file_path)
+        except DatabaseTransferError as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+
+        stats = result["stats"]
+        QMessageBox.information(
+            self,
+            "导出成功",
+            "完整数据库已导出：\n{0}\n\n当前活动任务 {1} 项，回收站记录 {2} 项。".format(
+                result["path"], stats["total"], self.storage.count_deleted()
+            ),
+        )
+
+    def _choose_source(self):
+        """选择并只读校验源数据库，更新数量预览和导入按钮状态。"""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择要导入的数据库",
+            os.path.expanduser("~"),
+            "SQLite 数据库 (*.db *.sqlite *.sqlite3);;所有文件 (*.*)",
+        )
+        if not file_path:
+            return
+
+        try:
+            info = self.storage.inspect_database_file(file_path)
+        except DatabaseTransferError as exc:
+            self.source_path = None
+            self.source_info = None
+            self.import_btn.setEnabled(False)
+            self.source_label.setText("所选文件无效，请重新选择。")
+            self.preview_label.setText(str(exc))
+            QMessageBox.warning(self, "无法读取数据库", str(exc))
+            return
+
+        self.source_path = info["path"]
+        self.source_info = info
+        self.source_label.setText(self.source_path)
+        legacy_text = "；旧版结构，导入后自动升级" if info["legacy_schema"] else ""
+        self.preview_label.setText(
+            "源库共 {0} 条：活动 {1} 条，回收站 {2} 条；与本机重复 ID {3} 个{4}。".format(
+                info["total"], info["active"], info["deleted"],
+                info["duplicate_ids"], legacy_text
+            )
+        )
+        self.import_btn.setEnabled(True)
+
+    def _confirm_import(self, mode, overwrite):
+        """
+        根据当前模式生成并显示导入确认框。
+
+        Parameters
+        ----------
+        mode : str
+            ``MODE_REPLACE`` 或 ``MODE_MERGE``。
+        overwrite : bool
+            合并时是否覆盖重复 ID。
+
+        Returns
+        -------
+        bool
+            用户选择“是”返回 True，否则返回 False。
+        """
+        if mode == self.MODE_REPLACE:
+            message = (
+                "将使用源数据库替换本机全部数据，本机现有任务和回收站都会被覆盖。\n"
+                "此操作不可直接撤销，但会先自动备份当前数据库。\n\n是否继续？"
+            )
+        elif overwrite:
+            message = (
+                "将合并源库任务，并用源记录覆盖本机相同 ID 的任务。\n"
+                "本机独有任务会保留；覆盖可能改变这些任务的内容、完成或删除状态。\n"
+                "导入前会自动备份当前数据库。是否继续？"
+            )
+        else:
+            message = (
+                "将合并源库中的新任务，重复 ID 默认保留本机记录。\n"
+                "本机独有任务和回收站不会被删除，导入前会自动备份。\n\n是否继续？"
+            )
+        answer = QMessageBox.question(
+            self, "确认导入数据库", message,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        return answer == QMessageBox.Yes
+
+    def _import_database(self):
+        """执行用户选择的整库替换或合并，并显示结果和备份路径。"""
+        if not self.source_path or not self.source_info:
+            QMessageBox.information(self, "提示", "请先选择有效的数据库文件。")
+            return
+
+        mode = self.mode_combo.currentData()
+        overwrite = (
+            mode == self.MODE_MERGE
+            and self.duplicate_combo.currentData() == self.DUPLICATE_OVERWRITE
+        )
+        if not self._confirm_import(mode, overwrite):
+            return
+
+        try:
+            if mode == self.MODE_REPLACE:
+                result = self.storage.import_database(self.source_path)
+                message = (
+                    "整库导入完成：活动任务 {0} 条，回收站 {1} 条。\n"
+                    "导入前备份：\n{2}"
+                ).format(result["active"], result["deleted"], result["backup_path"])
+            else:
+                result = self.storage.merge_database(self.source_path, overwrite)
+                message = (
+                    "合并完成：新增 {0} 条，更新 {1} 条，跳过重复 {2} 条。\n"
+                    "导入前备份：\n{3}"
+                ).format(
+                    result["inserted"], result["updated"],
+                    result["skipped"], result["backup_path"]
+                )
+        except DatabaseTransferError as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+
+        self.data_changed = True
+        QMessageBox.information(self, "导入成功", message)
+        self.accept()
+
+
 class TodoMainWindow(QMainWindow):
     """
     TODO-List 主窗口。
@@ -854,8 +1187,8 @@ class TodoMainWindow(QMainWindow):
         self.startup_purged_count = 0
 
         self.setWindowTitle("我的待办清单")
-        self.resize(520, 640)
-        self.setMinimumSize(QSize(420, 480))
+        self.resize(640, 660)
+        self.setMinimumSize(QSize(600, 500))
 
         self._build_ui()
         self._apply_style()
@@ -1024,6 +1357,29 @@ class TodoMainWindow(QMainWindow):
         )
         self.export_btn.clicked.connect(self._handle_export)
         bottom_container.addWidget(self.export_btn, 0)
+
+        # 数据库级导入/导出入口，用于设备间完整迁移。
+        self.data_transfer_btn = QPushButton("数据迁移")
+        self.data_transfer_btn.setCursor(Qt.PointingHandCursor)
+        self.data_transfer_btn.setStyleSheet(
+            """
+            QPushButton {
+                color: #5e60ce;
+                background-color: transparent;
+                border: 1px solid #c7c9d1;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                color: #3f429c;
+                border-color: #5e60ce;
+                background-color: #eef0fa;
+            }
+            """
+        )
+        self.data_transfer_btn.clicked.connect(self._handle_open_data_transfer)
+        bottom_container.addWidget(self.data_transfer_btn, 0)
 
         self.clear_done_btn = QPushButton("清除已完成")
         self.clear_done_btn.setCursor(Qt.PointingHandCursor)
@@ -1480,6 +1836,18 @@ class TodoMainWindow(QMainWindow):
         关闭对话框，主窗口都重新查询，避免内存列表与数据库状态不一致。
         """
         dialog = TrashDialog(self.storage, self, self.trash_retention_days)
+        dialog.exec_()
+        self._load_todos()
+        self._refresh_list()
+
+    def _handle_open_data_transfer(self):
+        """
+        打开数据库迁移对话框，并在关闭后重新加载全部任务数据。
+
+        无论对话框是完成导入还是直接关闭，都从数据库重新查询活动任务、
+        统计和回收站数量，避免导入后界面仍保留旧的内存列表。
+        """
+        dialog = DataTransferDialog(self.storage, self)
         dialog.exec_()
         self._load_todos()
         self._refresh_list()

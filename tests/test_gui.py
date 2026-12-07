@@ -14,9 +14,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import time
 import unittest
 
-from PyQt5.QtWidgets import QApplication, QMessageBox
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from src.gui import TodoMainWindow, TrashDialog
+from src.gui import DataTransferDialog, TodoMainWindow, TrashDialog
 from src.models import Todo
 from src.storage import TodoStorage
 
@@ -299,6 +299,133 @@ class TrashDialogTest(GuiTestCase):
         self.assertEqual(dialog.table.rowCount(), 0)
         self.assertFalse(dialog.empty_trash_btn.isEnabled())
         self.assertEqual(compact_called, [True])
+
+
+class DataTransferDialogTest(GuiTestCase):
+    """数据库迁移对话框的导出、模式切换、导入和主窗口刷新测试。"""
+
+    def _source_storage(self, name="gui_source.db"):
+        """
+        在临时目录创建源数据库。
+
+        Parameters
+        ----------
+        name : str, optional
+            源数据库文件名。
+
+        Returns
+        -------
+        tuple
+            ``(TodoStorage, str)``，包含源存储和路径。
+        """
+        path = os.path.join(self.temp_dir.name, name)
+        return TodoStorage(path), path
+
+    def _select_source_without_file_dialog(self, dialog, source_path):
+        """
+        绕过系统文件选择框，直接测试源文件校验和预览逻辑。
+
+        Parameters
+        ----------
+        dialog : DataTransferDialog
+            迁移对话框。
+        source_path : str
+            源数据库路径。
+
+        Returns
+        -------
+        None
+        """
+        # 直接注入已校验的源库信息，避免测试依赖系统文件选择框。
+        dialog.source_path = None
+        info = dialog.storage.inspect_database_file(source_path)
+        dialog.source_path = info["path"]
+        dialog.source_info = info
+        dialog.preview_label.setText(
+            "源库共 {0} 条：活动 {1} 条，回收站 {2} 条；重复 {3} 个。".format(
+                info["total"], info["active"], info["deleted"], info["duplicate_ids"]
+            )
+        )
+        dialog.import_btn.setEnabled(True)
+
+    def test_mode_controls_enable_overwrite_only_for_merge(self):
+        """默认合并模式允许重复策略，整库替换时禁用该策略。"""
+        dialog = DataTransferDialog(self.storage)
+        self.windows.append(dialog)
+
+        self.assertEqual(dialog.mode_combo.currentData(), dialog.MODE_MERGE)
+        self.assertTrue(dialog.duplicate_combo.isEnabled())
+        self.assertFalse(dialog.import_btn.isEnabled())
+
+        dialog.mode_combo.setCurrentIndex(1)
+        self.assertEqual(dialog.mode_combo.currentData(), dialog.MODE_REPLACE)
+        self.assertFalse(dialog.duplicate_combo.isEnabled())
+
+        dialog.mode_combo.setCurrentIndex(0)
+        self.assertTrue(dialog.duplicate_combo.isEnabled())
+
+    def test_export_database_uses_selected_path(self):
+        """导出按钮应调用存储层并在指定路径生成数据库文件。"""
+        self._add_todo("导出任务")
+        dialog = DataTransferDialog(self.storage)
+        self.windows.append(dialog)
+        target = os.path.join(self.temp_dir.name, "gui_export.db")
+
+        original_save = QFileDialog.getSaveFileName
+        QFileDialog.getSaveFileName = staticmethod(
+            lambda *args, **kwargs: (target, "SQLite 数据库 (*.db)")
+        )
+        try:
+            dialog._export_database()
+        finally:
+            QFileDialog.getSaveFileName = original_save
+
+        self.assertTrue(os.path.isfile(target))
+        exported = TodoStorage(target)
+        self.assertEqual(exported.load()[0].text, "导出任务")
+
+    def test_merge_import_marks_dialog_changed(self):
+        """GUI 合并导入后应更新数据库、设置 data_changed 并关闭对话框。"""
+        local = self._add_todo("本机任务")
+        source, source_path = self._source_storage("gui_merge.db")
+        source.add_todo(Todo(text="源库新增"))
+        dialog = DataTransferDialog(self.storage)
+        self.windows.append(dialog)
+        self._select_source_without_file_dialog(dialog, source_path)
+
+        dialog._import_database()
+
+        self.assertTrue(dialog.data_changed)
+        self.assertEqual(dialog.result(), dialog.Accepted)
+        titles = {todo.text for todo in self.storage.load()}
+        self.assertEqual(titles, {"本机任务", "源库新增"})
+        self.assertIn(local.id, [todo.id for todo in self.storage.load()])
+
+    def test_replace_import_reloads_main_window(self):
+        """通过主窗口打开迁移对话框并替换后，主列表应显示源库任务。"""
+        self._add_todo("旧任务")
+        source, source_path = self._source_storage("gui_replace.db")
+        source.add_todo(Todo(text="替换后的任务"))
+        window = self._create_main_window()
+
+        original_exec = DataTransferDialog.exec_
+
+        def fake_exec(dialog):
+            """直接选择源库并执行整库替换，避免模态事件循环。"""
+            dialog.mode_combo.setCurrentIndex(1)
+            self._select_source_without_file_dialog(dialog, source_path)
+            dialog._import_database()
+            return dialog.result()
+
+        DataTransferDialog.exec_ = fake_exec
+        try:
+            window._handle_open_data_transfer()
+        finally:
+            DataTransferDialog.exec_ = original_exec
+
+        self.assertEqual(len(window.todos), 1)
+        self.assertEqual(window.todos[0].text, "替换后的任务")
+        self.assertIn("共 1 项", window.status_label.text())
 
 
 if __name__ == "__main__":

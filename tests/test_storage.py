@@ -13,7 +13,11 @@ import time
 import unittest
 
 from src.models import Todo
-from src.storage import DEFAULT_TRASH_RETENTION_DAYS, TodoStorage
+from src.storage import (
+    DEFAULT_TRASH_RETENTION_DAYS,
+    DatabaseTransferError,
+    TodoStorage,
+)
 
 
 class TodoStorageTestCase(unittest.TestCase):
@@ -434,6 +438,269 @@ class ClearDoneScopeTest(TodoStorageTestCase):
         self.storage.delete_todo(trashed)
 
         self.assertEqual(self.storage.count_done_before(self.now + 1), 1)
+
+
+class DatabaseTransferTest(TodoStorageTestCase):
+    """数据库文件导出、整库替换和按 ID 合并测试。"""
+
+    def _other_storage(self, name="device_a.db"):
+        """
+        创建另一台设备的临时存储实例。
+
+        Parameters
+        ----------
+        name : str, optional
+            临时目录内的数据库文件名。
+
+        Returns
+        -------
+        tuple
+            ``(TodoStorage, str)``，包含实例和数据库路径。
+        """
+        path = os.path.join(self.temp_dir.name, name)
+        return TodoStorage(path), path
+
+    def _backup_files(self):
+        """
+        列出当前数据库自动备份目录中的文件。
+
+        Returns
+        -------
+        list of str
+            备份文件完整路径，按修改时间排序。
+        """
+        backup_dir = os.path.join(self.temp_dir.name, "backups")
+        if not os.path.isdir(backup_dir):
+            return []
+        return [
+            os.path.join(backup_dir, name)
+            for name in os.listdir(backup_dir)
+            if name.endswith(".db")
+        ]
+
+    def test_export_contains_active_and_trashed_records(self):
+        """导出文件应保留活动任务、回收站和删除时间，并可独立打开。"""
+        active = self._make_todo("活动任务")
+        trashed = self._make_todo("回收站任务", done=True)
+        self.storage.delete_todo(trashed)
+
+        target = os.path.join(self.temp_dir.name, "export", "device_a.db")
+        result = self.storage.export_database(target)
+
+        self.assertEqual(result["path"], os.path.abspath(target))
+        self.assertTrue(os.path.isfile(target))
+        exported = TodoStorage(target)
+        self.assertEqual([item.id for item in exported.load()], [active.id])
+        self.assertEqual(
+            [item.id for item in exported.load_deleted()], [trashed.id]
+        )
+        self.assertEqual(exported.count_stats()["total"], 1)
+
+    def test_export_rejects_overwriting_current_database(self):
+        """导出目标等于当前库时应拒绝，避免破坏正在使用的数据。"""
+        with self.assertRaises(DatabaseTransferError):
+            self.storage.export_database(self.db_path)
+
+    def test_inspect_reports_counts_and_duplicate_ids(self):
+        """源库预览应返回活动、回收站、旧库标记及与本机重复的 ID 数。"""
+        shared = self._make_todo("双方共有")
+        other, other_path = self._other_storage("source_preview.db")
+        other.add_todo(shared)
+        source_deleted = Todo(text="源库回收站")
+        other.add_todo(source_deleted)
+        other.delete_todo(source_deleted)
+        other.add_todo(Todo(text="源库独有"))
+
+        info = self.storage.inspect_database_file(other_path)
+
+        self.assertEqual(info["total"], 3)
+        self.assertEqual(info["active"], 2)
+        self.assertEqual(info["deleted"], 1)
+        self.assertEqual(info["duplicate_ids"], 1)
+        self.assertFalse(info["legacy_schema"])
+
+    def test_import_replaces_database_and_backup_preserves_old_data(self):
+        """整库替换后应与源库一致，导入前备份应保留本机旧任务。"""
+        old = self._make_todo("本机旧任务")
+        source, source_path = self._other_storage("source_replace.db")
+        source_active = Todo(text="源库活动")
+        source_trashed = Todo(text="源库回收站")
+        source.add_todo(source_active)
+        source.add_todo(source_trashed)
+        source.delete_todo(source_trashed)
+
+        result = self.storage.import_database(source_path)
+
+        self.assertEqual(result["total"], 2)
+        self.assertTrue(os.path.isfile(result["backup_path"]))
+        self.assertEqual([item.text for item in self.storage.load()], ["源库活动"])
+        self.assertEqual(len(self.storage.load_deleted()), 1)
+        self.assertNotIn(old.id, [item.id for item in self.storage.load()])
+
+        backup = TodoStorage(result["backup_path"])
+        self.assertEqual([item.id for item in backup.load()], [old.id])
+
+    def test_import_legacy_database_migrates_after_replace(self):
+        """导入缺少删除字段的旧库后应自动迁移并可正常使用回收站。"""
+        source_path = os.path.join(self.temp_dir.name, "legacy_import.db")
+        old_time = self.now - 1000
+        with self._raw_connection(source_path) as conn:
+            conn.execute(
+                "CREATE TABLE todos ("
+                "id TEXT PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, "
+                "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO todos (id, text, done, created_at, updated_at) "
+                "VALUES ('legacy-1', '旧库任务', 1, ?, ?)",
+                (old_time, old_time),
+            )
+
+        result = self.storage.import_database(source_path)
+
+        self.assertTrue(result["legacy_schema"])
+        self.assertEqual(self.storage.count_stats()["done"], 1)
+        restored = self.storage.load()[0]
+        self.assertFalse(restored.deleted)
+        self.assertTrue(self.storage.delete_todo(restored))
+        self.assertIsNotNone(self.storage.load_deleted()[0].deleted_at)
+
+    def test_import_rejects_invalid_sources_without_writing(self):
+        """非数据库、缺表、空文件和当前库都应在备份/替换前被拒绝。"""
+        current = self._make_todo("不能丢失")
+        text_path = os.path.join(self.temp_dir.name, "not_a_database.db")
+        with open(text_path, "w", encoding="utf-8") as fp:
+            fp.write("this is not sqlite")
+
+        missing_table_path = os.path.join(self.temp_dir.name, "missing_table.db")
+        with self._raw_connection(missing_table_path) as conn:
+            conn.execute("CREATE TABLE other (id TEXT PRIMARY KEY)")
+
+        empty_path = os.path.join(self.temp_dir.name, "empty.db")
+        open(empty_path, "wb").close()
+
+        for path in (text_path, missing_table_path, empty_path, self.db_path):
+            with self.subTest(path=path):
+                with self.assertRaises(DatabaseTransferError):
+                    self.storage.import_database(path)
+
+        self.assertEqual([item.id for item in self.storage.load()], [current.id])
+        self.assertEqual(self._backup_files(), [])
+
+    def test_import_rolls_back_when_post_replace_migration_fails(self):
+        """替换后的迁移失败时应恢复导入前数据，并保留备份文件。"""
+        old = self._make_todo("回滚后仍存在")
+        source, source_path = self._other_storage("source_rollback.db")
+        source.add_todo(Todo(text="不应留在主库"))
+        original_ensure = self.storage._ensure_database
+        calls = {"count": 0}
+
+        def failing_ensure():
+            """导入后的第一次迁移故意失败，之后恢复时允许成功。"""
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise sqlite3.OperationalError("模拟迁移失败")
+            return original_ensure()
+
+        self.storage._ensure_database = failing_ensure
+        with self.assertRaises(DatabaseTransferError):
+            self.storage.import_database(source_path)
+
+        self.assertEqual([item.id for item in self.storage.load()], [old.id])
+        self.assertEqual(len(self._backup_files()), 1)
+
+    def test_merge_skip_duplicates_preserves_local_and_adds_new(self):
+        """跳过重复合并应新增源库独有 ID，保留本机同 ID 和本机独有任务。"""
+        shared = self._make_todo("本机版本")
+        local_only = self._make_todo("本机独有")
+        source, source_path = self._other_storage("source_merge_skip.db")
+        source_shared = Todo(
+            text="源库版本", done=True, id=shared.id,
+            created_at=shared.created_at, updated_at=shared.updated_at,
+        )
+        source_new = Todo(text="源库新增")
+        source.add_todo(source_shared)
+        source.add_todo(source_new)
+
+        result = self.storage.merge_database(source_path, overwrite_duplicates=False)
+
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(result["updated"], 0)
+        self.assertEqual(result["skipped"], 1)
+        todos = {item.id: item for item in self.storage.load()}
+        self.assertEqual(todos[shared.id].text, "本机版本")
+        self.assertFalse(todos[shared.id].done)
+        self.assertIn(local_only.id, todos)
+        self.assertIn(source_new.id, todos)
+        self.assertTrue(os.path.isfile(result["backup_path"]))
+
+    def test_merge_overwrite_duplicates_updates_all_task_fields(self):
+        """覆盖重复应同步源记录的内容、完成状态和回收站状态。"""
+        shared = self._make_todo("本机旧文本")
+        local_only = self._make_todo("本机独有")
+        source, source_path = self._other_storage("source_merge_overwrite.db")
+        source_shared = Todo(
+            text="源库新文本", done=True, id=shared.id,
+            created_at=shared.created_at, updated_at=shared.updated_at + 10,
+        )
+        source.add_todo(source_shared)
+        source.delete_todo(source_shared)
+        source.add_todo(Todo(text="源库新增"))
+
+        result = self.storage.merge_database(source_path, overwrite_duplicates=True)
+
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["skipped"], 0)
+        self.assertIn(local_only.id, [item.id for item in self.storage.load()])
+        trashed = self.storage.load_deleted()
+        self.assertEqual(len(trashed), 1)
+        self.assertEqual(trashed[0].id, shared.id)
+        self.assertEqual(trashed[0].text, "源库新文本")
+        self.assertTrue(trashed[0].done)
+
+    def test_merge_legacy_source_uses_default_active_fields(self):
+        """合并旧库时缺少 deleted/deleted_at 应按正常任务处理。"""
+        source_path = os.path.join(self.temp_dir.name, "legacy_merge.db")
+        with self._raw_connection(source_path) as conn:
+            conn.execute(
+                "CREATE TABLE todos ("
+                "id TEXT PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, "
+                "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO todos VALUES ('legacy-merge', '旧库合并', 0, ?, ?)",
+                (self.now, self.now),
+            )
+
+        result = self.storage.merge_database(source_path)
+
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(self.storage.load()[0].id, "legacy-merge")
+
+    def test_merge_failure_rolls_back_all_rows(self):
+        """合并中途发生数据库错误时，已插入的前序任务也必须回滚。"""
+        source, source_path = self._other_storage("source_merge_failure.db")
+        source.add_todo(Todo(text="第一条应回滚"))
+        source.add_todo(Todo(text="第二条触发失败"))
+        # 使用真实 SQLite 触发器让第二条源任务的 INSERT 失败，避免修改
+        # Python 3.12 不可变的 sqlite3.Connection 内置方法。
+        with self._raw_connection(self.db_path) as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_second_merge_insert "
+                "BEFORE INSERT ON todos "
+                "WHEN NEW.text = '第二条触发失败' "
+                "BEGIN SELECT RAISE(ABORT, '模拟合并写入失败'); END"
+            )
+
+        with self.assertRaises(DatabaseTransferError):
+            self.storage.merge_database(source_path)
+
+        with self._raw_connection(self.db_path) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS fail_second_merge_insert")
+
+        self.assertEqual(self.storage.load(), [])
+        self.assertEqual(len(self._backup_files()), 1)
 
 
 if __name__ == "__main__":

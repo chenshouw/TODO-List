@@ -13,6 +13,7 @@ dist/
 
 # SQLite database (local user data)
 data/todos.db
+data/backups/
 
 # Virtual environment
 venv/

@@ -10,6 +10,33 @@
 
 ---
 
+## v1.6 — 数据库导出导入与设备迁移
+
+### 新增
+- **完整数据库导出**：通过 SQLite Backup API 生成一致性 `.db` 文件，包含活动任务、完成状态和回收站，可直接复制到其他设备。
+- **整库替换导入**：导入前校验 `integrity_check`、任务表和必要字段，预览任务数量；替换后自动迁移旧库结构。
+- **按任务 ID 合并**：保留本机独有任务；重复 ID 可选择跳过（默认）或使用源记录覆盖，整个合并在单事务中执行。
+- **导入前自动备份**：两种导入均保存到 `data/backups/`；整库替换失败时自动使用备份回滚。
+- **数据迁移界面**：主窗口新增「数据迁移」入口，支持文件选择、模式切换、重复策略、数量预览、结果及备份路径提示；导入后自动刷新主列表和回收站。
+
+### 修改
+- `.gitignore` 新增 `data/backups/`，避免个人数据库备份进入版本库。
+- 主窗口默认宽度调整为 640px、最小宽度 600px，容纳新增迁移入口。
+- 新增 11 项数据库传输测试和 4 项迁移 GUI 测试；总计 39 项自动化测试通过。
+
+### 验证
+- ✅ `python -m unittest discover -s tests -v`：39 项测试全部通过。
+- ✅ `python -m compileall -q main.py src tests`：编译检查通过。
+- ✅ 覆盖完整导出、整库替换、旧库迁移、非法文件、重复 ID、合并事务回滚、替换失败回滚和主窗口刷新。
+
+### 相关文件
+- [src/storage.py](file:///d:/TODO-List/src/storage.py) — 校验、导出、备份、替换、回滚和合并 API
+- [src/gui.py](file:///d:/TODO-List/src/gui.py) — `DataTransferDialog` 与主窗口入口
+- [tests/test_storage.py](file:///d:/TODO-List/tests/test_storage.py)
+- [tests/test_gui.py](file:///d:/TODO-List/tests/test_gui.py)
+
+---
+
 ## v1.5 — 回收站与已删除数据清理
 
 ### 背景
